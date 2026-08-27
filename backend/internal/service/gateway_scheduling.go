@@ -79,7 +79,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		// 无分组时只使用原生 anthropic 平台
 		platform = PlatformAnthropic
 	}
-	ctx = s.withGatewayProfitControlGate(ctx, groupID)
+	ctx = s.withGatewayProfitControlGate(ctx, groupID, requestedModel)
 	ctx = s.withCompositePoolQuotaAutoPauseContext(ctx)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
@@ -137,7 +137,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		ctx = WithoutCompositeRouteContext(ctx)
 	}
 	ctx = s.withGroupContext(ctx, group)
-	ctx = s.withGatewayProfitControlGate(ctx, groupID)
+	ctx = s.withGatewayProfitControlGate(ctx, groupID, requestedModel)
 	ctx, stickyTracker := withStickySelectionTracker(ctx)
 
 	ctx, platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
