@@ -13,6 +13,7 @@ import type {
   PaginatedResponse,
   AccountUsageInfo,
   WindowStats,
+  AccountPerfStats,
   ClaudeModel,
   AccountUsageStatsResponse,
   TempUnschedulableStatus,
@@ -580,6 +581,22 @@ export interface BatchTodayStatsResponse {
  */
 export async function getBatchTodayStats(accountIds: number[]): Promise<BatchTodayStatsResponse> {
   const { data } = await apiClient.post<BatchTodayStatsResponse>('/admin/accounts/today-stats/batch', {
+    account_ids: accountIds
+  })
+  return data
+}
+
+export interface BatchAccountPerfStatsResponse {
+  stats: Record<string, AccountPerfStats>
+}
+
+/**
+ * 批量获取多个账号近 30 分钟性能指标（平均 TTFT、decode 吞吐）
+ * @param accountIds - 账号 ID 列表
+ * @returns 以账号 ID（字符串）为键的性能指标映射
+ */
+export async function getBatchAccountPerfStats(accountIds: number[]): Promise<BatchAccountPerfStatsResponse> {
+  const { data } = await apiClient.post<BatchAccountPerfStatsResponse>('/admin/accounts/perf-stats/batch', {
     account_ids: accountIds
   })
   return data
@@ -1156,6 +1173,7 @@ export const accountsAPI = {
   getBatchUsage,
   getTodayStats,
   getBatchTodayStats,
+  getBatchAccountPerfStats,
   clearRateLimit,
   recoverState,
   resetAccountQuota,
