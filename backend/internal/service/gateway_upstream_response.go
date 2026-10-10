@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -967,6 +968,8 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return []string{block}, dataLine, nil, nil
 		}
 
+		firstTokenMs = apicompat.MarkFirstVisibleOutputSSE(firstTokenMs, startTime, eventName, dataLine)
+
 		dataLineBytes := []byte(dataLine)
 		if !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
 			// Fast path: the event is forwarded verbatim. Skip the map decode and
@@ -1176,6 +1179,59 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		resetKeepaliveTimer()
 	}
 
+	writeOutputBlocks := func(outputBlocks []string) {
+		for _, block := range outputBlocks {
+			if toolNameRestorer == nil {
+				writeRestoredBlock(block)
+				continue
+			}
+			dataAt := strings.Index(block, "data:")
+			if dataAt < 0 {
+				writeRestoredBlock(block)
+				continue
+			}
+			start := dataAt + len("data:")
+			if start < len(block) && block[start] == ' ' {
+				start++
+			}
+			end := len(block) - len("\n\n")
+			if end < start {
+				end = len(block)
+			}
+			payload := streamEventBytes(block[start:end])
+			var restored [2][]byte
+			n := toolNameRestorer.restoreInto(payload, &restored)
+			for i, ev := range restored[:n] {
+				if i == n-1 && bytes.Equal(ev, payload) {
+					writeRestoredBlock(block)
+					continue
+				}
+				prefix := block[:start]
+				if i == 0 && n == 2 {
+					// out[0] 是按约定补发的 carry，永远是 content_block_delta；
+					// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
+					prefix = "event: content_block_delta\ndata: "
+				}
+				writeRestoredParts(prefix, ev)
+			}
+		}
+	}
+
+	flushPendingEvents := func() {
+		if len(pendingEventLines) == 0 {
+			return
+		}
+		outputBlocks, _, usagePatch, _ := processSSEEvent(pendingEventLines)
+		pendingEventLines = pendingEventLines[:0]
+		if usagePatch != nil {
+			mergeSSEUsagePatch(usage, usagePatch)
+		}
+		// 首字节写出前仍可重试，残帧只计用量。
+		if !clientDisconnected && c.Writer.Written() {
+			writeOutputBlocks(outputBlocks)
+		}
+	}
+
 	for {
 		select {
 		case ev, ok := <-events:
@@ -1184,6 +1240,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 			if !ok {
 				// 上游完成，返回结果
+				flushPendingEvents()
 				flushCarry()
 				if !sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
@@ -1191,6 +1248,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				flushPendingEvents()
 				if sawTerminalEvent {
 					flushCarry()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
@@ -1255,54 +1313,12 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					return nil, err
 				}
 
-				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
-				if data != "" {
-					if firstTokenMs == nil && data != "[DONE]" && !anthropicStreamDataIsPing(data) {
-						ms := int(time.Since(startTime).Milliseconds())
-						firstTokenMs = &ms
-					}
-					if usagePatch != nil {
-						mergeSSEUsagePatch(usage, usagePatch)
-					}
+				// usage 按原事件合并一次，还原器可能把这一事件拆成多个块或整段扣住。
+				if data != "" && usagePatch != nil {
+					mergeSSEUsagePatch(usage, usagePatch)
 				}
 
-				if toolNameRestorer == nil {
-					for _, block := range outputBlocks {
-						writeRestoredBlock(block)
-					}
-				} else {
-					for _, block := range outputBlocks {
-						dataAt := strings.Index(block, "data:")
-						if dataAt < 0 {
-							writeRestoredBlock(block)
-							continue
-						}
-						start := dataAt + len("data:")
-						if start < len(block) && block[start] == ' ' {
-							start++
-						}
-						end := len(block) - len("\n\n")
-						if end < start {
-							end = len(block)
-						}
-						payload := streamEventBytes(block[start:end])
-						var restored [2][]byte
-						n := toolNameRestorer.restoreInto(payload, &restored)
-						for i, ev := range restored[:n] {
-							if i == n-1 && bytes.Equal(ev, payload) {
-								writeRestoredBlock(block)
-								continue
-							}
-							prefix := block[:start]
-							if i == 0 && n == 2 {
-								// out[0] 是按约定补发的 carry，永远是 content_block_delta；
-								// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
-								prefix = "event: content_block_delta\ndata: "
-							}
-							writeRestoredParts(prefix, ev)
-						}
-					}
-				}
+				writeOutputBlocks(outputBlocks)
 				continue
 			}
 
@@ -1313,6 +1329,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
+			flushPendingEvents()
 			if clientDisconnected {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after timeout")
 			}

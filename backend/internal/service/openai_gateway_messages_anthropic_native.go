@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -413,6 +414,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	// 当前 SSE 事件（空行分界）内最近一条 event: 行的事件名，用于识别
+	// data 载荷非 JSON 或缺 type 的 ping 保活事件。
+	pendingEventName := ""
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -544,11 +548,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
 				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" && !anthropicStreamDataIsPing(trimmed) {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
-				}
+				firstTokenMs = apicompat.MarkFirstVisibleOutputSSE(firstTokenMs, startTime, pendingEventName, trimmed)
 				parseSSEUsagePassthrough(data, usage)
+				pendingEventName = ""
 				trimmedBytes := []byte(trimmed)
 				if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(trimmedBytes, "type").String()), "error") {
 					if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, trimmedBytes, usage, originalModel, billingModel, upstreamModel) {
@@ -559,8 +561,13 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				}
 			} else {
 				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
-					sawTerminalEvent = true
+				if trimmed == "" {
+					pendingEventName = ""
+				} else if name, ok := extractOpenAISSEEventLine(trimmed); ok {
+					pendingEventName = name
+					if anthropicStreamEventIsTerminal(name, "") {
+						sawTerminalEvent = true
+					}
 				}
 			}
 

@@ -110,6 +110,19 @@ func TestHandleStreamingResponse_RestoresToolNameSplitAcrossTextDeltas(t *testin
 	require.NotContains(t, rec.Body.String(), "analyze_")
 }
 
+func TestHandleStreamingResponse_LastDeltaWithoutBlankLineRestoresSplitToolName(t *testing.T) {
+	svc := newToolNameSplitGatewayService()
+	c, rec, _ := newToolNameSplitContext(t)
+	first := tnSSEEvent(tnSSEDelta(t, 0, "text_delta", "text", "use analyze_r"))
+	last := tnSSEEvent(tnSSEDelta(t, 0, "text_delta", "text", "ea01 now"))
+	body := first + strings.TrimRight(last, "\n")
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+
+	_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+	require.ErrorContains(t, err, "missing terminal event")
+	require.Equal(t, "use read now", tnClientJoined(rec.Body.String(), "delta.text"))
+}
+
 func TestHandleStreamingResponse_RestoresToolNameSplitAcrossInputJSONDeltas(t *testing.T) {
 	svc := newToolNameSplitGatewayService()
 	c, rec, _ := newToolNameSplitContext(t)
