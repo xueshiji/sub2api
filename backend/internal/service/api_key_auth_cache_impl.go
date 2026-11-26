@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 31 // v31: per-model peak/off-peak multiplier rules; v30: group token limit fields; v29: group image_price_8k
+const apiKeyAuthSnapshotVersion = 32 // v32: group cache_hit_rate_adjustment; v31: per-model peak/off-peak multiplier rules; v30: group token limit fields; v29: group image_price_8k
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -444,6 +444,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			ProfitControlEnabled:            apiKey.Group.ProfitControlEnabled,
 			ProfitMinMargin:                 apiKey.Group.ProfitMinMargin,
 			ProfitSafetyBuffer:              apiKey.Group.ProfitSafetyBuffer,
+			CacheHitRateAdjustment:          apiKey.Group.CacheHitRateAdjustment,
 			RequirePrivacySet:               apiKey.Group.RequirePrivacySet,
 		}
 	}
@@ -556,6 +557,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ProfitControlEnabled:            snapshot.Group.ProfitControlEnabled,
 			ProfitMinMargin:                 snapshot.Group.ProfitMinMargin,
 			ProfitSafetyBuffer:              snapshot.Group.ProfitSafetyBuffer,
+			CacheHitRateAdjustment:          snapshot.Group.CacheHitRateAdjustment,
 			RequirePrivacySet:               snapshot.Group.RequirePrivacySet,
 		}
 	}

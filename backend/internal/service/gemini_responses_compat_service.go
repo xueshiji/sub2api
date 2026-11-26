@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/gin-gonic/gin"
 )
 
@@ -198,7 +199,7 @@ func (s *GeminiMessagesCompatService) writeGeminiResponsesJSON(
 	if opts.storeResponseState && responsesResp != nil {
 		s.saveGeminiResponsesState(ctx, c, responsesResp.ID, opts.resolvedInputItems, responsesResp.Output)
 	}
-	c.Data(http.StatusOK, "application/json", respBytes)
+	c.Data(http.StatusOK, "application/json", cachehitadj.RewriteOpenAIUsageJSON(respBytes, cacheHitRateAdjustmentFromGin(c)))
 	return nil
 }
 

@@ -21,6 +21,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
@@ -1051,11 +1052,11 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 			observeGeminiImageOutputs(c, collectedBytes)
 			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
-			c.JSON(http.StatusOK, claudeResp)
 			usage = usageObj2
 			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0) {
 				usage = usageObj
 			}
+			writeClaudeResponseWithClientUsage(c, claudeResp, usage)
 		} else {
 			usage, err = s.handleNonStreamingResponse(c, resp, originalModel, renderWithAntigravity)
 			if err != nil {
@@ -1603,7 +1604,11 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			b, _ := json.Marshal(collected)
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(b)
 			observeGeminiImageOutputs(c, b)
-			c.Data(http.StatusOK, "application/json", b)
+			clientBody := b
+			if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+				clientBody = cachehitadj.RewriteGeminiUsageJSON(b, cacheAdj)
+			}
+			c.Data(http.StatusOK, "application/json", clientBody)
 			usage = usageObj
 		} else {
 			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID, observeGrounding)
@@ -2179,6 +2184,23 @@ type geminiStreamResult struct {
 	finished         bool // 断开前已收到上游 finishReason
 }
 
+// writeClaudeResponseWithClientUsage 写出 Gemini 转换出的 Claude 响应：
+// 比例大于 0 时 input_tokens 与 cache_read_input_tokens 取计费口径（修正后）的数值。
+func writeClaudeResponseWithClientUsage(c *gin.Context, claudeResp map[string]any, usage *ClaudeUsage) {
+	if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+		if usageMap, ok := claudeResp["usage"].(map[string]any); ok {
+			adj := cachehitadj.Adjust(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, cacheAdj)
+			usageMap["input_tokens"] = adj.InputTokens
+			if adj.CacheReadTokens > 0 {
+				usageMap["cache_read_input_tokens"] = adj.CacheReadTokens
+			} else {
+				delete(usageMap, "cache_read_input_tokens")
+			}
+		}
+	}
+	c.JSON(http.StatusOK, claudeResp)
+}
+
 // handleNonStreamingResponse 转换非流式响应。renderWithAntigravity 为 true 时响应体由 antigravity 的非流式处理器渲染，
 // 计费用量仍取自上游 usageMetadata。
 func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string, renderWithAntigravity bool) (*ClaudeUsage, error) {
@@ -2203,7 +2225,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 		if err != nil {
 			return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 		}
-		c.Data(http.StatusOK, "application/json", claudeResp)
+		c.Data(http.StatusOK, "application/json", cachehitadj.RewriteAnthropicUsageJSON(claudeResp, "usage", cacheHitRateAdjustmentFromGin(c)))
 		usage := extractGeminiUsage(unwrappedBody)
 		if usage == nil {
 			usage = &ClaudeUsage{}
@@ -2217,7 +2239,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	}
 
 	claudeResp, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, unwrappedBody, false)
-	c.JSON(http.StatusOK, claudeResp)
+	writeClaudeResponseWithClientUsage(c, claudeResp, usage)
 
 	return usage, nil
 }
@@ -2607,14 +2629,21 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		stopReason = "tool_use"
 	}
 
+	clientInputTokens := usage.InputTokens
+	clientCacheReadTokens := usage.CacheReadInputTokens
+	if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+		adj := cachehitadj.Adjust(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, cacheAdj)
+		clientInputTokens = adj.InputTokens
+		clientCacheReadTokens = adj.CacheReadTokens
+	}
 	usageObj := map[string]any{
 		"output_tokens": usage.OutputTokens,
 	}
-	if usage.InputTokens > 0 || usage.CacheReadInputTokens > 0 {
-		usageObj["input_tokens"] = usage.InputTokens
+	if clientInputTokens > 0 || clientCacheReadTokens > 0 {
+		usageObj["input_tokens"] = clientInputTokens
 	}
-	if usage.CacheReadInputTokens > 0 {
-		usageObj["cache_read_input_tokens"] = usage.CacheReadInputTokens
+	if clientCacheReadTokens > 0 {
+		usageObj["cache_read_input_tokens"] = clientCacheReadTokens
 	}
 	writeSSE(c.Writer, "message_delta", map[string]any{
 		"type": "message_delta",
@@ -3003,10 +3032,15 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	c.Data(resp.StatusCode, contentType, respBody)
+	rawUsage := extractGeminiUsage(respBody)
+	clientBody := respBody
+	if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+		clientBody = cachehitadj.RewriteGeminiUsageJSON(respBody, cacheAdj)
+	}
+	c.Data(resp.StatusCode, contentType, clientBody)
 
-	if u := extractGeminiUsage(respBody); u != nil {
-		return u, nil
+	if rawUsage != nil {
+		return rawUsage, nil
 	}
 	return &ClaudeUsage{}, nil
 }
@@ -3106,10 +3140,15 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 
 					if isOAuth {
 						// SSE format requires double newline (\n\n) to separate events
-						_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rawToWrite)
+						out := rawToWrite
+						if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+							out = string(cachehitadj.RewriteGeminiUsageJSON([]byte(out), cacheAdj))
+						}
+						_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", out)
 					} else {
 						// Pass-through for AI Studio responses.
-						_, _ = io.WriteString(c.Writer, line)
+						outLine := rewriteSSEDataLine(line, cacheHitRateAdjustmentFromGin(c), cachehitadj.RewriteGeminiUsageJSON)
+						_, _ = io.WriteString(c.Writer, outLine)
 					}
 					flusher.Flush()
 				}

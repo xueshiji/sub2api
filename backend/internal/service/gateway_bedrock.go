@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 
 	"github.com/gin-gonic/gin"
@@ -413,6 +414,11 @@ func (s *GatewayService) handleBedrockNonStreamingResponse(
 
 	usage := parseClaudeUsageFromResponseBody(body)
 	MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), body, usage)
+
+	// 改写只作用于返回客户端的 body；usage 保持真实值供计费。
+	if cacheAdj := cacheHitRateAdjustmentFromContext(ctx); cacheAdj > 0 {
+		body = cachehitadj.RewriteAnthropicUsageJSON(body, "usage", cacheAdj)
+	}
 
 	c.Header("Content-Type", "application/json")
 	if v := resp.Header.Get("x-amzn-requestid"); v != "" {

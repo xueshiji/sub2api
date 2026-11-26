@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -562,6 +563,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	inPartialEvent := false
 	clientModel := compositeClientModel(ctx, "")
+	cacheUsageRewriter := &cachehitadj.AnthropicStreamRewriter{}
 
 	var pendingEventLines []string
 	currentEventName := ""
@@ -795,6 +797,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				pendingEventLines = append(pendingEventLines, line)
 				inPartialEvent = true
 				continue
+			}
+			if cacheAdj := cacheHitRateAdjustmentFromContext(ctx); cacheAdj > 0 {
+				line = rewriteSSEDataLine(line, cacheAdj, cacheUsageRewriter.Rewrite)
 			}
 
 			if isClientUncommitted() || currentEventIsError || len(pendingEventLines) > 0 {
@@ -1123,6 +1128,15 @@ func normalizeAnthropicCompatiblePromptUsage(usageNode gjson.Result, usage *Clau
 	return true
 }
 
+// claudeUsageNode wraps a decoded usage object for normalizeAnthropicCompatiblePromptUsage.
+func claudeUsageNode(usageObj map[string]any) gjson.Result {
+	raw, err := json.Marshal(usageObj)
+	if err != nil {
+		return gjson.Result{}
+	}
+	return gjson.ParseBytes(raw)
+}
+
 func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	usage := &ClaudeUsage{}
 	if len(body) == 0 {
@@ -1241,6 +1255,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
+	if cacheAdj := cacheHitRateAdjustmentFromContext(ctx); cacheAdj > 0 {
+		body = cachehitadj.RewriteAnthropicUsageJSON(body, "usage", cacheAdj)
+	}
 	c.Data(resp.StatusCode, contentType, body)
 	return usage, nil
 }

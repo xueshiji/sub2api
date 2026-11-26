@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -293,7 +294,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 				return nil, err
 			}
 		} else {
-			c.JSON(http.StatusOK, apicompat.ResponsesToChatCompletions(responsesResp, originalModel))
+			writeChatCompletionsResponseWithClientUsage(c, apicompat.ResponsesToChatCompletions(responsesResp, originalModel), usageObj2)
 		}
 		usage = usageObj2
 	} else {
@@ -519,8 +520,19 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	}
 
 	chatResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
-	c.JSON(http.StatusOK, chatResp)
+	writeChatCompletionsResponseWithClientUsage(c, chatResp, usage)
 	return usage, nil
+}
+
+// writeChatCompletionsResponseWithClientUsage 写出 Gemini 转换出的 Chat Completions 非流式响应。
+// usage 不带缓存字段时通用改写不生效，比例大于 0 时 prompt_tokens 取计费口径（修正后）的未缓存输入 token 数。
+func writeChatCompletionsResponseWithClientUsage(c *gin.Context, chatResp *apicompat.ChatCompletionsResponse, usage *ClaudeUsage) {
+	cacheAdj := cacheHitRateAdjustmentFromGin(c)
+	if cacheAdj > 0 && chatResp.Usage != nil && (chatResp.Usage.PromptTokensDetails == nil || chatResp.Usage.PromptTokensDetails.CachedTokens == 0) {
+		chatResp.Usage.PromptTokens = cachehitadj.Adjust(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, cacheAdj).InputTokens
+		chatResp.Usage.TotalTokens = chatResp.Usage.PromptTokens + chatResp.Usage.CompletionTokens
+	}
+	writeJSONWithUsageRewrite(c, http.StatusOK, chatResp, cacheAdj, cachehitadj.RewriteOpenAIUsageJSON)
 }
 
 func geminiResponseToChatCompletions(
@@ -601,11 +613,13 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finishReason != ""}
 	}
 
+	cacheAdj := cacheHitRateAdjustmentFromGin(c)
 	writeChatChunk := func(chunk apicompat.ChatCompletionsChunk) bool {
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
 			return false
 		}
+		sse = rewriteSSEBlock(sse, cacheAdj, cachehitadj.RewriteOpenAIUsageJSON)
 		if _, err := io.WriteString(c.Writer, sse); err != nil {
 			clientDisconnect = true
 			return true
@@ -640,6 +654,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 							stateSaved = true
 						}
 					}
+					restored = cachehitadj.RewriteOpenAIUsageJSON(restored, cacheAdj)
 					if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", eventType, restored); err != nil {
 						clientDisconnect = true
 						return true

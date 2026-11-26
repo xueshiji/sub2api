@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +84,27 @@ func TestGeminiMessagesCompatServiceForward_VertexAPIKeyWithProjectUsesProjectEn
 	require.NotNil(t, result)
 	require.Equal(t, "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-3-flash-preview:generateContent", httpStub.lastReq.URL.String())
 	requireVertexAPIKeyAuth(t, httpStub.lastReq)
+}
+
+func TestGeminiVertexMessages_CacheAdjustedUsageMatchesBilling(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			account := geminiVertexAPIKeyTestAccount("")
+			tc := geminiCacheAdjCase{
+				stream: stream,
+				body:   []byte(fmt.Sprintf(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}],"max_tokens":64,"stream":%t}`, stream)),
+				forward: func(svc *GeminiMessagesCompatService, c *gin.Context, _ *Account, body []byte) (*ForwardResult, error) {
+					return svc.Forward(c.Request.Context(), c, account, body)
+				},
+			}
+			rec, result, _ := geminiCacheAdjRequest(t, tc, &Group{ID: 1, CacheHitRateAdjustment: 0.05}, geminiCacheAdjUpstreamCacheRead)
+			require.Equal(t, geminiCacheAdjUpstreamCacheRead, result.Usage.CacheReadInputTokens)
+			billed := geminiCacheAdjBilledUsage(t, result, account)
+			client := geminiCacheAdjLastUsage(rec.Body.String(), geminiCacheAdjClaudePaths)
+			require.Equal(t, billed.InputTokens, client.prompt)
+			require.Equal(t, billed.CacheReadInputTokens, client.cached)
+		})
+	}
 }
 
 func TestGeminiForwardAsChatCompletions_VertexAPIKeyUsesAPIKeyHeader(t *testing.T) {
