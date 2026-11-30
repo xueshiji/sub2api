@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,23 +15,36 @@ import (
 // after each operation permits arbitrarily long upstream thinking intervals.
 // Wrapping below Gin also covers all its ResponseWriter decorators and keeps
 // HTTP/2 deadlines scoped to the individual stream.
+// A non-positive timeout leaves writes unbounded except for request overrides.
 func WithWriteTimeout(next http.Handler, timeout time.Duration) http.Handler {
-	if timeout <= 0 {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		writer := &writeTimeoutWriter{ResponseWriter: w, timeout: timeout, cancel: cancel}
-		next.ServeHTTP(writer, r.WithContext(ctx))
+		next.ServeHTTP(writer, r.WithContext(context.WithValue(ctx, writeTimeoutKey{}, writer)))
 	})
+}
+
+type writeTimeoutKey struct{}
+
+// SetWriteTimeoutOverride 为当前请求临时收紧单次写/Flush 的 deadline，
+// 返回的函数用于恢复配置的超时；配置超时为 0 时仍支持临时期限。
+func SetWriteTimeoutOverride(ctx context.Context, timeout time.Duration) func() {
+	writer, _ := ctx.Value(writeTimeoutKey{}).(*writeTimeoutWriter)
+	if writer == nil || timeout <= 0 {
+		return func() {}
+	}
+	writer.overrideNanos.Store(int64(timeout))
+	return func() { writer.overrideNanos.Store(0) }
 }
 
 type writeTimeoutWriter struct {
 	http.ResponseWriter
-	timeout time.Duration
-	cancel  context.CancelFunc
-	err     error
+	timeout       time.Duration
+	overrideNanos atomic.Int64
+	cancel        context.CancelFunc
+	err           error
+	deadlineSet   bool
 }
 
 func (w *writeTimeoutWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -39,7 +53,15 @@ func (w *writeTimeoutWriter) start() error {
 	if w.err != nil {
 		return w.err
 	}
-	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.timeout))
+	timeout := w.timeout
+	if override := time.Duration(w.overrideNanos.Load()); override > 0 && (timeout <= 0 || override < timeout) {
+		timeout = override
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(timeout))
+	w.deadlineSet = err == nil
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.fail(err)
 	}
@@ -47,6 +69,10 @@ func (w *writeTimeoutWriter) start() error {
 }
 
 func (w *writeTimeoutWriter) finish() {
+	if !w.deadlineSet {
+		return
+	}
+	w.deadlineSet = false
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Time{})
 }
 

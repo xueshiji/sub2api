@@ -253,7 +253,6 @@ type stubConcurrencyCache struct {
 	loadBatchErr    error
 	loadMap         map[int64]*AccountLoadInfo
 	acquireResults  map[int64]bool
-	waitCounts      map[int64]int
 	skipDefaultLoad bool
 }
 
@@ -725,15 +724,6 @@ func TestOpenAIGatewayService_GenerateSessionHash_EmptyBodyStillEmpty(t *testing
 	svc := &OpenAIGatewayService{}
 	require.Empty(t, svc.GenerateSessionHash(c, []byte(`{}`)))
 	require.Empty(t, svc.GenerateSessionHash(c, nil))
-}
-
-func (c stubConcurrencyCache) GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error) {
-	if c.waitCounts != nil {
-		if count, ok := c.waitCounts[accountID]; ok {
-			return count, nil
-		}
-	}
-	return 0, nil
 }
 
 type stubGatewayCache struct {
@@ -1234,7 +1224,6 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyWaitPlan(t *testing.T) {
 	}
 	concurrencyCache := stubConcurrencyCache{
 		acquireResults: map[int64]bool{1: false},
-		waitCounts:     map[int64]int{1: 0},
 	}
 
 	svc := &OpenAIGatewayService{
@@ -1269,7 +1258,6 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBindin
 	}
 	concurrencyCache := stubConcurrencyCache{
 		acquireResults: map[int64]bool{1: false, 2: true},
-		waitCounts:     map[int64]int{1: 1},
 		loadMap: map[int64]*AccountLoadInfo{
 			1: {AccountID: 1, LoadRate: 100},
 			2: {AccountID: 2, LoadRate: 10},
@@ -1309,8 +1297,8 @@ func TestOpenAISelectAccountWithLoadAwareness_PrefersLowerLoad(t *testing.T) {
 	cache := &stubGatewayCache{}
 	concurrencyCache := stubConcurrencyCache{
 		loadMap: map[int64]*AccountLoadInfo{
-			1: {AccountID: 1, LoadRate: 80},
-			2: {AccountID: 2, LoadRate: 10},
+			1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 100},
+			2: {AccountID: 2, LoadRate: 0},
 		},
 	}
 
@@ -1442,7 +1430,7 @@ func TestOpenAISelectAccountWithLoadAwareness_AllFullWaitPlan(t *testing.T) {
 	cache := &stubGatewayCache{}
 	concurrencyCache := stubConcurrencyCache{
 		loadMap: map[int64]*AccountLoadInfo{
-			1: {AccountID: 1, LoadRate: 100},
+			1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 100},
 		},
 	}
 
@@ -1458,6 +1446,12 @@ func TestOpenAISelectAccountWithLoadAwareness_AllFullWaitPlan(t *testing.T) {
 	}
 	if selection == nil || selection.WaitPlan == nil {
 		t.Fatalf("expected wait plan")
+	}
+	if selection.WaitPlan.AccountID != 1 {
+		t.Fatalf("expected fallback wait plan on the sticky account")
+	}
+	if selection.WaitPlan.MaxWaiting != 100 || selection.WaitPlan.Timeout != 30*time.Second {
+		t.Fatalf("expected fallback wait limits, got max_waiting=%d timeout=%s", selection.WaitPlan.MaxWaiting, selection.WaitPlan.Timeout)
 	}
 }
 
@@ -1500,7 +1494,7 @@ func TestOpenAISelectAccountWithLoadAwareness_MissingLoadInfo(t *testing.T) {
 	cache := &stubGatewayCache{}
 	concurrencyCache := stubConcurrencyCache{
 		loadMap: map[int64]*AccountLoadInfo{
-			1: {AccountID: 1, LoadRate: 50},
+			1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 100},
 		},
 		skipDefaultLoad: true,
 	}

@@ -2109,7 +2109,6 @@ type mockConcurrencyCache struct {
 	acquireResults      map[int64]bool
 	loadBatchErr        error
 	loadMap             map[int64]*AccountLoadInfo
-	waitCounts          map[int64]int
 	skipDefaultLoad     bool
 }
 
@@ -2139,23 +2138,6 @@ func (m *mockConcurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, a
 	return result, nil
 }
 
-func (m *mockConcurrencyCache) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	return true, nil
-}
-
-func (m *mockConcurrencyCache) DecrementAccountWaitCount(ctx context.Context, accountID int64) error {
-	return nil
-}
-
-func (m *mockConcurrencyCache) GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error) {
-	if m.waitCounts != nil {
-		if count, ok := m.waitCounts[accountID]; ok {
-			return count, nil
-		}
-	}
-	return 0, nil
-}
-
 func (m *mockConcurrencyCache) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
 	return true, nil
 }
@@ -2166,14 +2148,6 @@ func (m *mockConcurrencyCache) ReleaseUserSlot(ctx context.Context, userID int64
 
 func (m *mockConcurrencyCache) GetUserConcurrency(ctx context.Context, userID int64) (int, error) {
 	return 0, nil
-}
-
-func (m *mockConcurrencyCache) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	return true, nil
-}
-
-func (m *mockConcurrencyCache) DecrementWaitCount(ctx context.Context, userID int64) error {
-	return nil
 }
 
 func (m *mockConcurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
@@ -2609,7 +2583,6 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 
 		concurrencyCache := &mockConcurrencyCache{
 			acquireResults: map[int64]bool{1: false},
-			waitCounts:     map[int64]int{1: 0},
 		}
 
 		svc := &GatewayService{
@@ -2703,7 +2676,6 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 
 		concurrencyCache := &mockConcurrencyCache{
 			acquireResults: map[int64]bool{1: false},
-			waitCounts:     map[int64]int{1: 0},
 		}
 
 		svc := &GatewayService{
@@ -2867,8 +2839,8 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 
 		concurrencyCache := &mockConcurrencyCache{
 			loadMap: map[int64]*AccountLoadInfo{
-				1: {AccountID: 1, LoadRate: 80},
-				2: {AccountID: 2, LoadRate: 20},
+				1: {AccountID: 1, CurrentConcurrency: 4, LoadRate: 80},
+				2: {AccountID: 2, CurrentConcurrency: 1, LoadRate: 20},
 			},
 		}
 
@@ -2925,8 +2897,8 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 		concurrencyCache := &mockConcurrencyCache{
 			acquireResults: map[int64]bool{1: false, 2: false},
 			loadMap: map[int64]*AccountLoadInfo{
-				1: {AccountID: 1, LoadRate: 10},
-				2: {AccountID: 2, LoadRate: 20},
+				1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 20},
+				2: {AccountID: 2, CurrentConcurrency: 2, LoadRate: 40},
 			},
 		}
 
@@ -2982,8 +2954,8 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 
 		concurrencyCache := &mockConcurrencyCache{
 			loadMap: map[int64]*AccountLoadInfo{
-				1: {AccountID: 1, LoadRate: 100},
-				2: {AccountID: 2, LoadRate: 100},
+				1: {AccountID: 1, CurrentConcurrency: 5, LoadRate: 100},
+				2: {AccountID: 2, CurrentConcurrency: 5, LoadRate: 100},
 				3: {AccountID: 3, LoadRate: 0},
 			},
 		}
@@ -3276,8 +3248,8 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 		concurrencyCache := &mockConcurrencyCache{
 			acquireResults: map[int64]bool{1: false, 2: false},
 			loadMap: map[int64]*AccountLoadInfo{
-				1: {AccountID: 1, LoadRate: 10},
-				2: {AccountID: 2, LoadRate: 20},
+				1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 20},
+				2: {AccountID: 2, CurrentConcurrency: 2, LoadRate: 40},
 			},
 		}
 
@@ -3314,7 +3286,7 @@ func TestGatewayService_SelectAccountWithLoadAwareness(t *testing.T) {
 
 		concurrencyCache := &mockConcurrencyCache{
 			loadMap: map[int64]*AccountLoadInfo{
-				1: {AccountID: 1, LoadRate: 50},
+				1: {AccountID: 1, CurrentConcurrency: 3, LoadRate: 60},
 			},
 			skipDefaultLoad: true,
 		}

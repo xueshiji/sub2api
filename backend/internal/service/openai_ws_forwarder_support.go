@@ -494,6 +494,7 @@ func (s *OpenAIGatewayService) selectAccountByPreviousResponseIDForCapability(
 
 	cfg := s.schedulingConfig()
 	if s.concurrencyService != nil {
+		// previous_response_id 绑定上游 key/project，槽位忙时只能在原账号排队。
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
 			Account: account,
 			WaitPlan: &AccountWaitPlan{

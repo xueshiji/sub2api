@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -107,27 +109,18 @@ func claudeCodeBodyMapFromParsedRequest(parsedReq *service.ParsedRequest) map[st
 }
 
 // 并发槽位等待相关常量
-//
-// 性能优化说明：
-// 原实现使用固定间隔（100ms）轮询并发槽位，存在以下问题：
-// 1. 高并发时频繁轮询增加 Redis 压力
-// 2. 固定间隔可能导致多个请求同时重试（惊群效应）
-//
-// 新实现使用指数退避 + 抖动算法：
-// 1. 初始退避 100ms，每次乘以 1.5，最大 2s
-// 2. 添加 ±20% 的随机抖动，分散重试时间点
-// 3. 减少 Redis 压力，避免惊群效应
 const (
 	// maxConcurrencyWait 等待并发槽位的最大时间
 	maxConcurrencyWait = 60 * time.Second
 	// defaultPingInterval 流式响应等待时发送 ping 的默认间隔
 	defaultPingInterval = 10 * time.Second
-	// initialBackoff 初始退避时间
-	initialBackoff = 100 * time.Millisecond
-	// backoffMultiplier 退避时间乘数（指数退避）
+	// gatewayPingWriteTimeout 单次 SSE ping 的写超时，慢客户端不得阻塞队列推进
+	gatewayPingWriteTimeout = 2 * time.Second
+
+	// 用户消息串行队列使用的指数退避参数
+	initialBackoff    = 100 * time.Millisecond
 	backoffMultiplier = 1.5
-	// maxBackoff 最大退避时间
-	maxBackoff = 2 * time.Second
+	maxBackoff        = 2 * time.Second
 )
 
 // SSEPingFormat defines the format of SSE ping events for different platforms
@@ -201,26 +194,6 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	}
 }
 
-// IncrementWaitCount increments the wait count for a user
-func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	return h.concurrencyService.IncrementWaitCount(ctx, userID, maxWait)
-}
-
-// DecrementWaitCount decrements the wait count for a user
-func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64) {
-	h.concurrencyService.DecrementWaitCount(ctx, userID)
-}
-
-// IncrementAccountWaitCount increments the wait count for an account
-func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	return h.concurrencyService.IncrementAccountWaitCount(ctx, accountID, maxWait)
-}
-
-// DecrementAccountWaitCount decrements the wait count for an account
-func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
-	h.concurrencyService.DecrementAccountWaitCount(ctx, accountID)
-}
-
 // TryAcquireUserSlot 尝试立即获取用户并发槽位。
 // 返回值: (releaseFunc, acquired, error)
 func (h *ConcurrencyHelper) TryAcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int) (func(), bool, error) {
@@ -284,25 +257,55 @@ func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userI
 		return h.withAPIKeySlotFromGin(c, releaseFunc), nil
 	}
 
-	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
-	if queueLimit < 1 {
-		queueLimit = 1
-	}
-	canWait, err := h.IncrementWaitCount(ctx, userID, queueLimit)
-	if err != nil {
-		return nil, err
-	}
-	if !canWait {
-		return nil, &WaitQueueFullError{SlotType: "user"}
-	}
-	defer h.DecrementWaitCount(ctx, userID)
-
-	// Need to wait - handle streaming ping if needed
-	releaseFunc, err = h.waitForSlotWithPingTimeout(c, "user", userID, maxConcurrency, timeout, isStream, streamStarted, false)
+	queueLimit := userSlotQueueLimit(maxConcurrency)
+	releaseFunc, err = h.waitForSlotWithPingTimeout(c, service.SlotTypeUser, userID, maxConcurrency, queueLimit, queueLimit, timeout, isStream, streamStarted, false)
 	if err != nil {
 		return nil, err
 	}
 	return h.withAPIKeySlotFromGin(c, releaseFunc), nil
+}
+
+func userSlotQueueLimit(maxConcurrency int) int {
+	limit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
+	if limit < 1 {
+		limit = 1
+	}
+	return limit
+}
+
+// AcquireUserSlotWithQueueWait 给 WS/Live 使用的短等待用户槽位；超时或队列满时
+// 返回 acquired=false，不当作基础设施错误。
+func (h *ConcurrencyHelper) AcquireUserSlotWithQueueWait(ctx context.Context, userID int64, maxConcurrency int, timeout time.Duration) (func(), bool, error) {
+	queueLimit := userSlotQueueLimit(maxConcurrency)
+	result, err := h.concurrencyService.AcquireSlotWithQueueWait(ctx, service.SlotTypeUser, userID, maxConcurrency, queueLimit, queueLimit, timeout)
+	if err != nil {
+		return nil, false, err
+	}
+	if result == nil || !result.Acquired {
+		return nil, false, nil
+	}
+	return result.ReleaseFunc, true, nil
+}
+
+// AcquireUserSlotWithQueueWaitForAPIKey 在短等待成功后保留 API Key 槽位跟踪。
+func (h *ConcurrencyHelper) AcquireUserSlotWithQueueWaitForAPIKey(ctx context.Context, userID int64, maxConcurrency int, apiKeyID int64, timeout time.Duration) (func(), bool, error) {
+	releaseFunc, acquired, err := h.AcquireUserSlotWithQueueWait(ctx, userID, maxConcurrency, timeout)
+	if err != nil || !acquired {
+		return releaseFunc, acquired, err
+	}
+	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), true, nil
+}
+
+// AcquireAccountSlotWithQueueWait 给 WS/Live 使用的短等待账号槽位。
+func (h *ConcurrencyHelper) AcquireAccountSlotWithQueueWait(ctx context.Context, accountID int64, maxConcurrency, maxWaiting, overflowMaxWaiting int, timeout time.Duration) (func(), bool, error) {
+	result, err := h.concurrencyService.AcquireSlotWithQueueWait(ctx, service.SlotTypeAccount, accountID, maxConcurrency, maxWaiting, overflowMaxWaiting, timeout)
+	if err != nil {
+		return nil, false, err
+	}
+	if result == nil || !result.Acquired {
+		return nil, false, nil
+	}
+	return result.ReleaseFunc, true, nil
 }
 
 func (h *ConcurrencyHelper) withAPIKeySlotFromGin(c *gin.Context, releaseFunc func()) func() {
@@ -335,42 +338,17 @@ func (h *ConcurrencyHelper) withAPIKeySlot(ctx context.Context, apiKeyID int64, 
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
 func (h *ConcurrencyHelper) AcquireAccountSlotWithWait(c *gin.Context, accountID int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
-	ctx := c.Request.Context()
-
-	// Try to acquire immediately
-	releaseFunc, acquired, err := h.TryAcquireAccountSlot(ctx, accountID, maxConcurrency)
-	if err != nil {
-		return nil, err
-	}
-
-	if acquired {
-		return releaseFunc, nil
-	}
-
-	// Need to wait - handle streaming ping if needed
-	return h.waitForSlotWithPing(c, "account", accountID, maxConcurrency, isStream, streamStarted)
+	queueLimit := userSlotQueueLimit(maxConcurrency)
+	return h.AcquireAccountSlotWithWaitTimeout(c, accountID, maxConcurrency, queueLimit, queueLimit, maxConcurrencyWait, isStream, streamStarted)
 }
 
-// waitForSlotWithPing waits for a concurrency slot, sending ping events for streaming requests.
-// streamStarted pointer is updated when streaming begins (for proper error handling by caller).
-func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string, id int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
-	return h.waitForSlotWithPingTimeout(c, slotType, id, maxConcurrency, maxConcurrencyWait, isStream, streamStarted, false)
-}
-
-// waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
-func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+// waitForSlotWithPingTimeout 入队等待 FIFO turn；maxWaiting/overflowMaxWaiting 控制队列深度。
+func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency, maxWaiting, overflowMaxWaiting int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
-	acquireSlot := func() (*service.AcquireResult, error) {
-		if slotType == "user" {
-			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
-		}
-		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
-	}
-
 	if tryImmediate {
-		result, err := acquireSlot()
+		result, err := h.acquireSlotOnce(ctx, slotType, id, maxConcurrency)
 		if err != nil {
 			return nil, err
 		}
@@ -382,11 +360,8 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	// Determine if ping is needed (streaming + ping format defined)
 	needPing := isStream && h.pingFormat != "" && h.pingInterval > 0
 
-	var flusher http.Flusher
 	if needPing {
-		var ok bool
-		flusher, ok = c.Writer.(http.Flusher)
-		if !ok {
+		if _, ok := c.Writer.(http.Flusher); !ok {
 			return nil, fmt.Errorf("streaming not supported")
 		}
 	}
@@ -399,20 +374,19 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 		pingCh = pingTicker.C
 	}
 
-	backoff := initialBackoff
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
+	waiter, err := h.concurrencyService.EnqueueSlotWaiter(ctx, slotType, id, maxWaiting, overflowMaxWaiting)
+	if err != nil {
+		if errors.Is(err, service.ErrSlotWaitQueueFull) {
+			return nil, &WaitQueueFullError{SlotType: slotType}
+		}
+		return nil, err
+	}
+	defer h.concurrencyService.CloseWaiter(waiter)
 
 	for {
 		select {
 		case <-ctx.Done():
-			if parentErr := c.Request.Context().Err(); parentErr != nil {
-				return nil, parentErr
-			}
-			return nil, &ConcurrencyError{
-				SlotType:  slotType,
-				IsTimeout: true,
-			}
+			return nil, h.waitSlotContextError(c, ctx, slotType)
 
 		case <-pingCh:
 			// Send ping to keep connection alive
@@ -423,46 +397,86 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 				c.Header("X-Accel-Buffering", "no")
 				*streamStarted = true
 			}
-			written, err := fmt.Fprint(c.Writer, string(h.pingFormat))
+			written, err := writeGatewaySSEPing(c, string(h.pingFormat))
 			if err != nil {
 				return nil, err
 			}
 			recordGatewayStreamHeartbeat(c, written)
-			flusher.Flush()
 
-		case <-timer.C:
-			// Try to acquire slot
-			result, err := acquireSlot()
-			if err != nil {
-				return nil, err
+		case <-waiter.GrantCh():
+			result, acquireErr := h.concurrencyService.TryAcquireWaiter(ctx, waiter, maxConcurrency)
+			if acquireErr != nil {
+				if ctx.Err() != nil {
+					return nil, h.waitSlotContextError(c, ctx, slotType)
+				}
+				return nil, acquireErr
 			}
-
 			if result.Acquired {
 				return result.ReleaseFunc, nil
 			}
-			backoff = nextBackoff(backoff)
-			timer.Reset(backoff)
 		}
 	}
 }
 
-// AcquireAccountSlotWithWaitTimeout acquires an account slot with a custom timeout (keeps SSE ping).
-func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, accountID int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
-	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true)
+func (h *ConcurrencyHelper) acquireSlotOnce(ctx context.Context, slotType string, id int64, maxConcurrency int) (*service.AcquireResult, error) {
+	if slotType == service.SlotTypeUser {
+		return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+	}
+	return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
 }
 
-// nextBackoff 计算下一次退避时间
-// 性能优化：使用指数退避 + 随机抖动，避免惊群效应
-// current: 当前退避时间
-// 返回值：下一次退避时间（100ms ~ 2s 之间）
+func (h *ConcurrencyHelper) waitSlotContextError(c *gin.Context, ctx context.Context, slotType string) error {
+	if c != nil && c.Request != nil {
+		if parentErr := c.Request.Context().Err(); parentErr != nil {
+			return parentErr
+		}
+	}
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return &ConcurrencyError{
+		SlotType:  slotType,
+		IsTimeout: true,
+	}
+}
+
+// writeGatewaySSEPing 在 ping 写超时内写入并 Flush 一次 SSE ping，慢客户端不得阻塞等待队列。
+func writeGatewaySSEPing(c *gin.Context, payload string) (int, error) {
+	restore := pkghttputil.SetWriteTimeoutOverride(c.Request.Context(), gatewayPingWriteTimeout)
+	defer restore()
+
+	controller := http.NewResponseController(c.Writer)
+	deadlineSupported := true
+	if err := controller.SetWriteDeadline(time.Now().Add(gatewayPingWriteTimeout)); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			deadlineSupported = false
+		} else {
+			return 0, err
+		}
+	}
+	written, writeErr := fmt.Fprint(c.Writer, payload)
+	if writeErr == nil {
+		writeErr = controller.Flush()
+	}
+	if deadlineSupported {
+		if err := controller.SetWriteDeadline(time.Time{}); err != nil && writeErr == nil && !errors.Is(err, http.ErrNotSupported) {
+			writeErr = err
+		}
+	}
+	return written, writeErr
+}
+
+// AcquireAccountSlotWithWaitTimeout acquires an account slot with a custom timeout (keeps SSE ping).
+func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, accountID int64, maxConcurrency, maxWaiting, overflowMaxWaiting int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
+	return h.waitForSlotWithPingTimeout(c, service.SlotTypeAccount, accountID, maxConcurrency, maxWaiting, overflowMaxWaiting, timeout, isStream, streamStarted, true)
+}
+
+// nextBackoff 计算下一次退避时间（用户消息串行队列轮询使用）。
 func nextBackoff(current time.Duration) time.Duration {
-	// 指数退避：当前时间 * 1.5
 	next := time.Duration(float64(current) * backoffMultiplier)
 	if next > maxBackoff {
 		next = maxBackoff
 	}
-	// 添加 ±20% 的随机抖动（jitter 范围 0.8 ~ 1.2）
-	// 抖动可以分散多个请求的重试时间点，避免同时冲击 Redis
 	jitter := 0.8 + rand.Float64()*0.4
 	jittered := time.Duration(float64(next) * jitter)
 	if jittered < initialBackoff {

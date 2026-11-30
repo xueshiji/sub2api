@@ -143,3 +143,50 @@ func TestWriteTimeoutFlushCancelsContextAndRemembersFailure(t *testing.T) {
 	_, err = w.Write([]byte("must not retry after failed flush"))
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }
+
+type overrideDeadlineRecorder struct {
+	header    http.Header
+	deadlines chan time.Time
+	clears    int
+}
+
+func (w *overrideDeadlineRecorder) Header() http.Header         { return w.header }
+func (w *overrideDeadlineRecorder) Write(p []byte) (int, error) { return len(p), nil }
+func (w *overrideDeadlineRecorder) WriteHeader(int)             {}
+func (w *overrideDeadlineRecorder) FlushError() error           { return nil }
+func (w *overrideDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		w.deadlines <- deadline
+	} else {
+		w.clears++
+	}
+	return nil
+}
+
+func TestWriteTimeoutOverrideCapsFlushDeadline(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Hour} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			underlying := &overrideDeadlineRecorder{header: make(http.Header), deadlines: make(chan time.Time, 4)}
+			handler := WithWriteTimeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				restore := SetWriteTimeoutOverride(r.Context(), 5*time.Millisecond)
+				require.NoError(t, http.NewResponseController(w).Flush())
+				restore()
+				require.NoError(t, http.NewResponseController(w).Flush())
+			}), timeout)
+			handler.ServeHTTP(underlying, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			require.NotEmpty(t, underlying.deadlines)
+			first := <-underlying.deadlines
+			require.WithinDuration(t, time.Now(), first, 100*time.Millisecond)
+			if timeout > 0 {
+				require.NotEmpty(t, underlying.deadlines)
+				second := <-underlying.deadlines
+				require.WithinDuration(t, time.Now().Add(timeout), second, 10*time.Second)
+				require.Equal(t, 2, underlying.clears)
+			} else {
+				require.Equal(t, 1, underlying.clears)
+			}
+			require.Empty(t, underlying.deadlines)
+		})
+	}
+}

@@ -1243,8 +1243,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 							return markStickySessionHit(selection, true), nil
 						}
 
-						waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
-						if waitingCount < cfg.StickySessionMaxWaiting {
+						if s.shouldEscapeStickyQueue(ctx, accountID, result) {
+							stickySpillover = true
+						} else {
 							selection, selectErr := s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
 								MaxConcurrency: account.Concurrency,
@@ -1253,7 +1254,6 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 							})
 							return markStickySessionHit(selection, true), selectErr
 						}
-						stickySpillover = true
 					}
 				}
 			}
@@ -1780,4 +1780,31 @@ func (s *OpenAIGatewayService) schedulingConfig() config.GatewaySchedulingConfig
 		LoadBatchEnabled:         true,
 		SlotCleanupInterval:      30 * time.Second,
 	}
+}
+
+// SchedulingFallbackMaxWaiting 返回兜底排队允许的最大等待数。
+func (s *OpenAIGatewayService) SchedulingFallbackMaxWaiting() int {
+	return s.schedulingConfig().FallbackMaxWaiting
+}
+
+// SchedulingStickyMaxWaiting 返回粘性队列的常规等待上限。
+func (s *OpenAIGatewayService) SchedulingStickyMaxWaiting() int {
+	return s.schedulingConfig().StickySessionMaxWaiting
+}
+
+// shouldEscapeStickyQueue 判断粘性账号是否应因槽位/排队压力交给负载均衡换号。
+// capacity_full 表示队列空闲但容量已满；队列已有等待者时只有达到粘性上限才逃逸。
+func (s *OpenAIGatewayService) shouldEscapeStickyQueue(ctx context.Context, accountID int64, result *AcquireResult) bool {
+	if s == nil || s.concurrencyService == nil || result == nil || result.Acquired {
+		return false
+	}
+	if result.Reason == AcquireReasonCapacityFull {
+		return true
+	}
+	waitingCount, err := s.concurrencyService.GetAccountWaitingCount(ctx, accountID)
+	if err != nil {
+		return false
+	}
+	stickyMaxWaiting := s.schedulingConfig().StickySessionMaxWaiting
+	return stickyMaxWaiting > 0 && waitingCount >= stickyMaxWaiting
 }

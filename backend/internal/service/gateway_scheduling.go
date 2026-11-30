@@ -833,6 +833,11 @@ func (s *GatewayService) schedulingConfig() config.GatewaySchedulingConfig {
 	}
 }
 
+// SchedulingFallbackMaxWaiting 返回兜底排队允许的最大等待数。
+func (s *GatewayService) SchedulingFallbackMaxWaiting() int {
+	return s.schedulingConfig().FallbackMaxWaiting
+}
+
 func (s *GatewayService) withGroupContext(ctx context.Context, group *Group) context.Context {
 	if !IsGroupContextValid(group) {
 		return ctx

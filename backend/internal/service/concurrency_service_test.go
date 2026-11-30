@@ -21,10 +21,6 @@ type stubConcurrencyCacheForTest struct {
 	releaseErr           error
 	concurrency          int
 	concurrencyErr       error
-	waitAllowed          bool
-	waitErr              error
-	waitCount            int
-	waitCountErr         error
 	loadBatch            map[int64]*AccountLoadInfo
 	loadBatchErr         error
 	usersLoadBatch       map[int64]*UserLoadInfo
@@ -108,15 +104,6 @@ func (c *stubConcurrencyCacheForTest) GetAccountConcurrencyBatch(_ context.Conte
 	}
 	return result, nil
 }
-func (c *stubConcurrencyCacheForTest) IncrementAccountWaitCount(_ context.Context, _ int64, _ int) (bool, error) {
-	return c.waitAllowed, c.waitErr
-}
-func (c *stubConcurrencyCacheForTest) DecrementAccountWaitCount(_ context.Context, _ int64) error {
-	return nil
-}
-func (c *stubConcurrencyCacheForTest) GetAccountWaitingCount(_ context.Context, _ int64) (int, error) {
-	return c.waitCount, c.waitCountErr
-}
 func (c *stubConcurrencyCacheForTest) AcquireUserSlot(_ context.Context, _ int64, _ int, _ string) (bool, error) {
 	return c.acquireResult, c.acquireErr
 }
@@ -145,12 +132,6 @@ func (c *stubConcurrencyCacheForTest) GetAPIKeyConcurrencyBatch(_ context.Contex
 		result[apiKeyID] = c.apiKeyConcurrency[apiKeyID]
 	}
 	return result, nil
-}
-func (c *stubConcurrencyCacheForTest) IncrementWaitCount(_ context.Context, _ int64, _ int) (bool, error) {
-	return c.waitAllowed, c.waitErr
-}
-func (c *stubConcurrencyCacheForTest) DecrementWaitCount(_ context.Context, _ int64) error {
-	return nil
 }
 func (c *stubConcurrencyCacheForTest) GetAccountsLoadBatch(_ context.Context, _ []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
 	c.loadBatchCalls.Add(1)
@@ -452,10 +433,10 @@ func TestGenerateRequestID_UsesStablePrefixAndMonotonicCounter(t *testing.T) {
 	require.Equal(t, n1+1, n2, "计数器应单调递增")
 }
 
-func TestGetAccountsLoadBatch_ReturnsCorrectData(t *testing.T) {
+func TestGetAccountsLoadBatch_CorrectData(t *testing.T) {
 	expected := map[int64]*AccountLoadInfo{
 		1: {AccountID: 1, CurrentConcurrency: 3, WaitingCount: 0, LoadRate: 60},
-		2: {AccountID: 2, CurrentConcurrency: 5, WaitingCount: 2, LoadRate: 100},
+		2: {AccountID: 2, CurrentConcurrency: 5, WaitingCount: 0, LoadRate: 100},
 	}
 	cache := &stubConcurrencyCacheForTest{loadBatch: expected}
 	svc := NewConcurrencyService(cache)
@@ -467,6 +448,48 @@ func TestGetAccountsLoadBatch_ReturnsCorrectData(t *testing.T) {
 	result, err := svc.GetAccountsLoadBatch(context.Background(), accounts)
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
+}
+
+func TestGetAccountsLoadBatch_OverridesWaitingWithQueueDepth(t *testing.T) {
+	cache := &stubConcurrencyCacheForTest{loadBatch: map[int64]*AccountLoadInfo{
+		1: {AccountID: 1, CurrentConcurrency: 3, WaitingCount: 9, LoadRate: 240},
+		2: {AccountID: 2, CurrentConcurrency: 5, WaitingCount: 4, LoadRate: 180},
+	}}
+	svc := NewConcurrencyService(cache)
+	_, err := svc.EnqueueSlotWaiter(context.Background(), SlotTypeAccount, 1, 10, 10)
+	require.NoError(t, err)
+
+	accounts := []AccountWithConcurrency{
+		{ID: 1, MaxConcurrency: 5},
+		{ID: 2, MaxConcurrency: 5},
+	}
+	result, err := svc.GetAccountsLoadBatch(context.Background(), accounts)
+	require.NoError(t, err)
+	require.Equal(t, 1, result[1].WaitingCount)
+	require.Equal(t, 0, result[2].WaitingCount, "深度为 0 时同样覆盖旧计数")
+	require.Equal(t, 80, result[1].LoadRate)
+	require.Equal(t, 100, result[2].LoadRate)
+}
+
+func TestGetAccountsLoadBatch_DoesNotMutateTTLCache(t *testing.T) {
+	cache := &stubConcurrencyCacheForTest{loadBatch: map[int64]*AccountLoadInfo{
+		1: {AccountID: 1, CurrentConcurrency: 1, LoadRate: 20},
+	}}
+	svc := NewConcurrencyService(cache)
+	svc.SetAccountLoadBatchCacheTTL(time.Second)
+	accounts := []AccountWithConcurrency{{ID: 1, MaxConcurrency: 5}}
+
+	_, err := svc.GetAccountsLoadBatch(context.Background(), accounts)
+	require.NoError(t, err)
+
+	_, err = svc.EnqueueSlotWaiter(context.Background(), SlotTypeAccount, 1, 10, 10)
+	require.NoError(t, err)
+
+	second, err := svc.GetAccountsLoadBatch(context.Background(), accounts)
+	require.NoError(t, err)
+	require.Equal(t, 1, second[1].WaitingCount)
+	require.Equal(t, 0, cache.loadBatch[1].WaitingCount, "缓存中的等待数不应被本地深度覆盖")
+	require.Equal(t, int64(1), cache.loadBatchCalls.Load())
 }
 
 func TestGetAccountsLoadBatch_NilCache(t *testing.T) {
@@ -518,42 +541,6 @@ func TestGetAccountsLoadBatchFresh_BypassesShortTTLCache(t *testing.T) {
 	require.Equal(t, int64(2), cache.loadBatchCalls.Load())
 }
 
-func TestIncrementWaitCount_Success(t *testing.T) {
-	cache := &stubConcurrencyCacheForTest{waitAllowed: true}
-	svc := NewConcurrencyService(cache)
-
-	allowed, err := svc.IncrementWaitCount(context.Background(), 1, 25)
-	require.NoError(t, err)
-	require.True(t, allowed)
-}
-
-func TestIncrementWaitCount_QueueFull(t *testing.T) {
-	cache := &stubConcurrencyCacheForTest{waitAllowed: false}
-	svc := NewConcurrencyService(cache)
-
-	allowed, err := svc.IncrementWaitCount(context.Background(), 1, 25)
-	require.NoError(t, err)
-	require.False(t, allowed)
-}
-
-func TestIncrementWaitCount_FailOpen(t *testing.T) {
-	// Redis 错误时应 fail-open（允许请求通过）
-	cache := &stubConcurrencyCacheForTest{waitErr: errors.New("redis timeout")}
-	svc := NewConcurrencyService(cache)
-
-	allowed, err := svc.IncrementWaitCount(context.Background(), 1, 25)
-	require.NoError(t, err, "Redis 错误不应传播")
-	require.True(t, allowed, "Redis 错误时应 fail-open")
-}
-
-func TestIncrementWaitCount_NilCache(t *testing.T) {
-	svc := &ConcurrencyService{cache: nil}
-
-	allowed, err := svc.IncrementWaitCount(context.Background(), 1, 25)
-	require.NoError(t, err)
-	require.True(t, allowed, "nil cache 应 fail-open")
-}
-
 func TestCalculateMaxWait(t *testing.T) {
 	tests := []struct {
 		concurrency int
@@ -571,13 +558,18 @@ func TestCalculateMaxWait(t *testing.T) {
 	}
 }
 
-func TestGetAccountWaitingCount(t *testing.T) {
-	cache := &stubConcurrencyCacheForTest{waitCount: 5}
-	svc := NewConcurrencyService(cache)
+func TestGetAccountWaitingCount_UsesQueueDepth(t *testing.T) {
+	svc := NewConcurrencyService(&stubConcurrencyCacheForTest{})
+	_, err := svc.EnqueueSlotWaiter(context.Background(), SlotTypeAccount, 1, 10, 10)
+	require.NoError(t, err)
 
 	count, err := svc.GetAccountWaitingCount(context.Background(), 1)
 	require.NoError(t, err)
-	require.Equal(t, 5, count)
+	require.Equal(t, 1, count)
+
+	count, err = svc.GetAccountWaitingCount(context.Background(), 2)
+	require.NoError(t, err)
+	require.Equal(t, 0, count)
 }
 
 func TestGetAccountWaitingCount_NilCache(t *testing.T) {
@@ -598,21 +590,4 @@ func TestGetAccountConcurrencyBatch(t *testing.T) {
 	for _, id := range []int64{1, 2, 3} {
 		require.Equal(t, 3, result[id])
 	}
-}
-
-func TestIncrementAccountWaitCount_FailOpen(t *testing.T) {
-	cache := &stubConcurrencyCacheForTest{waitErr: errors.New("redis error")}
-	svc := NewConcurrencyService(cache)
-
-	allowed, err := svc.IncrementAccountWaitCount(context.Background(), 1, 10)
-	require.NoError(t, err, "Redis 错误不应传播")
-	require.True(t, allowed, "Redis 错误时应 fail-open")
-}
-
-func TestIncrementAccountWaitCount_NilCache(t *testing.T) {
-	svc := &ConcurrencyService{cache: nil}
-
-	allowed, err := svc.IncrementAccountWaitCount(context.Background(), 1, 10)
-	require.NoError(t, err)
-	require.True(t, allowed)
 }

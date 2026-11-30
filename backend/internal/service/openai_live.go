@@ -148,6 +148,7 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 	// 防御性装门按文本 D 过滤 Live 账号池且门与计费时刻不同源。
 	ctx = WithOpenAIProfitControlSuppressed(ctx)
 	var lastErr error
+	liveSlotDeadline := time.Now().Add(LiveSlotWaitTimeout)
 	for attempt := 0; attempt <= 3; attempt++ {
 		selection, _, selectErr := s.SelectAccountWithSchedulerForCapability(
 			ctx,
@@ -168,11 +169,46 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			}
 			return nil, selectErr
 		}
-		if selection == nil || selection.Account == nil || !selection.Acquired {
+		if selection == nil || selection.Account == nil {
 			if selection != nil && selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 			}
 			return nil, ErrLiveConcurrencyFull
+		}
+		if !selection.Acquired {
+			if selection.WaitPlan == nil || s.concurrencyService == nil {
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				return nil, ErrLiveConcurrencyFull
+			}
+			remaining := time.Until(liveSlotDeadline)
+			if remaining <= 0 {
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				return nil, ErrLiveConcurrencyFull
+			}
+			waitResult, waitErr := s.concurrencyService.AcquireSlotWithQueueWait(
+				ctx,
+				SlotTypeAccount,
+				selection.Account.ID,
+				selection.WaitPlan.MaxConcurrency,
+				selection.WaitPlan.MaxWaiting,
+				s.SchedulingFallbackMaxWaiting(),
+				remaining,
+			)
+			if waitErr != nil {
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				return nil, waitErr
+			}
+			if waitResult == nil || !waitResult.Acquired {
+				return nil, ErrLiveConcurrencyFull
+			}
+			selection.Acquired = true
+			selection.ReleaseFunc = waitResult.ReleaseFunc
 		}
 
 		account := selection.Account
@@ -792,6 +828,10 @@ func (s *OpenAIGatewayService) releaseLiveLease(accountID, userID, apiKeyID int6
 	ctx, cancel := context.WithTimeout(context.Background(), liveRedisOperationTimeout)
 	defer cancel()
 	_ = cache.ReleaseLiveLease(ctx, accountID, userID, apiKeyID, leaseID)
+	if s.concurrencyService != nil {
+		s.concurrencyService.NotifySlotReleased(SlotTypeAccount, accountID)
+		s.concurrencyService.NotifySlotReleased(SlotTypeUser, userID)
+	}
 }
 
 func (s *OpenAIGatewayService) finalizeLiveCall(record *LiveCallRecord) {

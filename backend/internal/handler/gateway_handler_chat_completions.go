@@ -250,6 +250,8 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				c,
 				account.ID,
 				selection.WaitPlan.MaxConcurrency,
+				selection.WaitPlan.MaxWaiting,
+				h.gatewayService.SchedulingFallbackMaxWaiting(),
 				selection.WaitPlan.Timeout,
 				reqStream,
 				&streamStarted,
