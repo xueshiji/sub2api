@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   shell:
-    runs-on: macos-15
+    # 脚本依赖 plutil/BSD stat，必须 macOS；公网仓库的 macos-15 是 arm64 镜像，排队频繁超时
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts
