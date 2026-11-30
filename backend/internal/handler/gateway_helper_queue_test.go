@@ -143,7 +143,7 @@ func (w *gatewayPingDeadlineRecorder) SetWriteDeadline(deadline time.Time) error
 }
 
 func (w *gatewayPingDeadlineRecorder) FlushError() error {
-	w.ResponseRecorder.Flush()
+	w.Flush()
 	return w.flushErr
 }
 
