@@ -320,9 +320,6 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 			21: false, // previous_response 命中的账号繁忙
 			22: true,  // 次优账号可用（若回退会命中）
 		},
-		waitCounts: map[int64]int{
-			21: 999,
-		},
 	}
 
 	svc := &OpenAIGatewayService{
@@ -339,7 +336,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(21), selection.Account.ID, "busy previous_response sticky account should remain selected")
+	require.Equal(t, int64(21), selection.Account.ID, "持有响应的账号繁忙时应保留粘性")
 	require.False(t, selection.Acquired)
 	require.NotNil(t, selection.WaitPlan)
 	require.Equal(t, int64(21), selection.WaitPlan.AccountID)

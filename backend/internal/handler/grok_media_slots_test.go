@@ -29,12 +29,11 @@ type grokMediaSlotsCache struct {
 	accounts                                       map[string]int64
 	users                                          map[string]int64
 	acquired, released, userAcquired, userReleased int
-	waiting, denied                                int
+	denied                                         int
 	full                                           bool
-	queueFull                                      bool
-	onWait                                         func()
 	duplicateRelease                               bool
 	peak                                           int
+	concurrency                                    *service.ConcurrencyService
 }
 
 func (s *grokMediaSlotsCache) AcquireAccountSlot(_ context.Context, id int64, _ int, request string) (bool, error) {
@@ -84,28 +83,6 @@ func (s *grokMediaSlotsCache) ReleaseUserSlot(_ context.Context, _ int64, reques
 	return nil
 }
 
-func (s *grokMediaSlotsCache) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
-	s.mu.Lock()
-	if s.queueFull {
-		s.mu.Unlock()
-		return false, nil
-	}
-	s.waiting++
-	onWait := s.onWait
-	s.mu.Unlock()
-	if onWait != nil {
-		onWait()
-	}
-	return true, nil
-}
-
-func (s *grokMediaSlotsCache) DecrementAccountWaitCount(context.Context, int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.waiting--
-	return nil
-}
-
 func (s *grokMediaSlotsCache) assertReleased(t *testing.T) {
 	t.Helper()
 	s.mu.Lock()
@@ -115,7 +92,6 @@ func (s *grokMediaSlotsCache) assertReleased(t *testing.T) {
 	require.Equal(t, s.acquired, s.released)
 	require.Equal(t, s.userAcquired, s.userReleased)
 	require.False(t, s.duplicateRelease)
-	require.Zero(t, s.waiting)
 }
 
 type grokMediaSlotBindings struct {
@@ -219,6 +195,7 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 	}
 	slots := &grokMediaSlotsCache{accounts: map[string]int64{}, users: map[string]int64{}}
 	concurrency := service.NewConcurrencyService(slots)
+	slots.concurrency = concurrency
 	bindings := &grokMediaSlotBindings{owner: 1}
 	upstream := &grokMediaSlotUpstream{call: func(*http.Request, int64) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
@@ -227,6 +204,7 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 20 * time.Millisecond
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+	cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
 	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
 	repo := grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: accounts}, mismatch: mismatch}
 	provider := service.NewGrokTokenProvider(repo, nil)
@@ -275,10 +253,14 @@ func TestGrokMediaLookupSlotLifecycle(t *testing.T) {
 				slots.full = true
 			}
 			if scenario == "queue full" {
-				slots.queueFull = true
+				for range 3 {
+					waiter, err := slots.concurrency.EnqueueSlotWaiter(ctx, service.SlotTypeAccount, 1, 3, 3)
+					require.NoError(t, err)
+					t.Cleanup(func() { slots.concurrency.CloseWaiter(waiter) })
+				}
 			}
 			if scenario == "cancel while waiting" {
-				slots.onWait = cancel
+				time.AfterFunc(5*time.Millisecond, cancel)
 			}
 			if scenario == "wait then acquired" {
 				slots.denied = 1

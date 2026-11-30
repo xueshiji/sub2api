@@ -182,23 +182,6 @@ func (s *ConcurrencyCacheSuite) TestAccountActiveIndex_AcquireAndRelease() {
 	require.ErrorIs(s.T(), err, redis.Nil, "index member should be removed after load drops to zero")
 }
 
-func (s *ConcurrencyCacheSuite) TestAccountActiveIndex_WaitLifecycle() {
-	accountID := int64(611)
-	member := strconv.FormatInt(accountID, 10)
-
-	ok, err := s.cache.IncrementAccountWaitCount(s.ctx, accountID, 2)
-	require.NoError(s.T(), err)
-	require.True(s.T(), ok)
-
-	_, err = s.rdb.ZScore(s.ctx, accountActiveIndexKey, member).Result()
-	require.NoError(s.T(), err, "wait increment should register index member")
-
-	require.NoError(s.T(), s.cache.DecrementAccountWaitCount(s.ctx, accountID))
-
-	_, err = s.rdb.ZScore(s.ctx, accountActiveIndexKey, member).Result()
-	require.ErrorIs(s.T(), err, redis.Nil, "index member should be removed after wait drops to zero")
-}
-
 func (s *ConcurrencyCacheSuite) TestUserActiveIndex_AcquireAndRelease() {
 	userID := int64(612)
 	member := strconv.FormatInt(userID, 10)
@@ -344,97 +327,6 @@ func (s *ConcurrencyCacheSuite) TestAPIKeySlot_TrackReleaseAndBatchCount() {
 	require.Equal(s.T(), 0, counts[apiKeyID])
 }
 
-func (s *ConcurrencyCacheSuite) TestWaitQueue_IncrementAndDecrement() {
-	userID := int64(20)
-	waitKey := fmt.Sprintf("%s%d", waitQueueKeyPrefix, userID)
-
-	ok, err := s.cache.IncrementWaitCount(s.ctx, userID, 2)
-	require.NoError(s.T(), err, "IncrementWaitCount 1")
-	require.True(s.T(), ok)
-
-	ok, err = s.cache.IncrementWaitCount(s.ctx, userID, 2)
-	require.NoError(s.T(), err, "IncrementWaitCount 2")
-	require.True(s.T(), ok)
-
-	ok, err = s.cache.IncrementWaitCount(s.ctx, userID, 2)
-	require.NoError(s.T(), err, "IncrementWaitCount 3")
-	require.False(s.T(), ok, "expected wait increment over max to fail")
-
-	ttl, err := s.rdb.TTL(s.ctx, waitKey).Result()
-	require.NoError(s.T(), err, "TTL waitKey")
-	s.AssertTTLWithin(ttl, 1*time.Second, testSlotTTL)
-
-	require.NoError(s.T(), s.cache.DecrementWaitCount(s.ctx, userID), "DecrementWaitCount")
-
-	val, err := s.rdb.Get(s.ctx, waitKey).Int()
-	if !errors.Is(err, redis.Nil) {
-		require.NoError(s.T(), err, "Get waitKey")
-	}
-	require.Equal(s.T(), 1, val, "expected wait count 1")
-}
-
-func (s *ConcurrencyCacheSuite) TestWaitQueue_DecrementNoNegative() {
-	userID := int64(300)
-	waitKey := fmt.Sprintf("%s%d", waitQueueKeyPrefix, userID)
-
-	// Test decrement on non-existent key - should not error and should not create negative value
-	require.NoError(s.T(), s.cache.DecrementWaitCount(s.ctx, userID), "DecrementWaitCount on non-existent key")
-
-	// Verify no key was created or it's not negative
-	val, err := s.rdb.Get(s.ctx, waitKey).Int()
-	if !errors.Is(err, redis.Nil) {
-		require.NoError(s.T(), err, "Get waitKey")
-	}
-	require.GreaterOrEqual(s.T(), val, 0, "expected non-negative wait count after decrement on empty")
-
-	// Set count to 1, then decrement twice
-	ok, err := s.cache.IncrementWaitCount(s.ctx, userID, 5)
-	require.NoError(s.T(), err, "IncrementWaitCount")
-	require.True(s.T(), ok)
-
-	// Decrement once (1 -> 0)
-	require.NoError(s.T(), s.cache.DecrementWaitCount(s.ctx, userID), "DecrementWaitCount")
-
-	// Decrement again on 0 - should not go negative
-	require.NoError(s.T(), s.cache.DecrementWaitCount(s.ctx, userID), "DecrementWaitCount on zero")
-
-	// Verify count is 0, not negative
-	val, err = s.rdb.Get(s.ctx, waitKey).Int()
-	if !errors.Is(err, redis.Nil) {
-		require.NoError(s.T(), err, "Get waitKey after double decrement")
-	}
-	require.GreaterOrEqual(s.T(), val, 0, "expected non-negative wait count")
-}
-
-func (s *ConcurrencyCacheSuite) TestAccountWaitQueue_IncrementAndDecrement() {
-	accountID := int64(30)
-	waitKey := fmt.Sprintf("%s%d", accountWaitKeyPrefix, accountID)
-
-	ok, err := s.cache.IncrementAccountWaitCount(s.ctx, accountID, 2)
-	require.NoError(s.T(), err, "IncrementAccountWaitCount 1")
-	require.True(s.T(), ok)
-
-	ok, err = s.cache.IncrementAccountWaitCount(s.ctx, accountID, 2)
-	require.NoError(s.T(), err, "IncrementAccountWaitCount 2")
-	require.True(s.T(), ok)
-
-	ok, err = s.cache.IncrementAccountWaitCount(s.ctx, accountID, 2)
-	require.NoError(s.T(), err, "IncrementAccountWaitCount 3")
-	require.False(s.T(), ok, "expected account wait increment over max to fail")
-
-	ttl, err := s.rdb.TTL(s.ctx, waitKey).Result()
-	require.NoError(s.T(), err, "TTL account waitKey")
-	s.AssertTTLWithin(ttl, 1*time.Second, testSlotTTL)
-
-	require.NoError(s.T(), s.cache.DecrementAccountWaitCount(s.ctx, accountID), "DecrementAccountWaitCount")
-
-	val, err := s.rdb.Get(s.ctx, waitKey).Int()
-	if !errors.Is(err, redis.Nil) {
-		require.NoError(s.T(), err, "Get waitKey")
-	}
-	require.Equal(s.T(), 1, val, "expected account wait count 1")
-}
-
 func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots() {
 	// 预置迁移 marker，隔离一次性清扫，只验证索引驱动的清理路径。
 	require.NoError(s.T(), s.rdb.Set(s.ctx, legacyWaitSweepMarkerKey, "1", 0).Err())
@@ -533,9 +425,6 @@ func (s *ConcurrencyCacheSuite) TestGetAccountsLoadBatch() {
 	require.NoError(s.T(), err)
 	require.True(s.T(), ok)
 	ok, err = s.cache.AcquireAccountSlot(s.ctx, account1, 3, "req2")
-	require.NoError(s.T(), err)
-	require.True(s.T(), ok)
-	ok, err = s.cache.IncrementAccountWaitCount(s.ctx, account1, 5)
 	require.NoError(s.T(), err)
 	require.True(s.T(), ok)
 

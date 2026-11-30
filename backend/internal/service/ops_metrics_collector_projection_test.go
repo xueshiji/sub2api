@@ -69,6 +69,17 @@ func TestCollectConcurrencyQueueDepthUsesProjectionAndPreservesFallbackResult(t 
 	projectionCache := &opsMetricsLoadCache{loads: loads}
 	projectionConcurrency := NewConcurrencyService(projectionCache)
 	projectionConcurrency.SetAccountLoadBatchCacheTTL(0)
+	enqueueQueueDepth := func(svc *ConcurrencyService) {
+		for i := 0; i < 2; i++ {
+			_, err := svc.EnqueueSlotWaiter(context.Background(), SlotTypeAccount, 11, 10, 10)
+			require.NoError(t, err)
+		}
+		for i := 0; i < 3; i++ {
+			_, err := svc.EnqueueSlotWaiter(context.Background(), SlotTypeAccount, 12, 10, 10)
+			require.NoError(t, err)
+		}
+	}
+	enqueueQueueDepth(projectionConcurrency)
 	projectionCollector := &OpsMetricsCollector{
 		accountRepo:        projectionRepo,
 		concurrencyService: projectionConcurrency,
@@ -78,6 +89,7 @@ func TestCollectConcurrencyQueueDepthUsesProjectionAndPreservesFallbackResult(t 
 	fallbackCache := &opsMetricsLoadCache{loads: loads}
 	fallbackConcurrency := NewConcurrencyService(fallbackCache)
 	fallbackConcurrency.SetAccountLoadBatchCacheTTL(0)
+	enqueueQueueDepth(fallbackConcurrency)
 	fallbackCollector := &OpsMetricsCollector{
 		accountRepo:        fallbackRepo,
 		concurrencyService: fallbackConcurrency,

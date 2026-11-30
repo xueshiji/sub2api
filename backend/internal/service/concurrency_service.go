@@ -28,20 +28,11 @@ type ConcurrencyCache interface {
 	GetAccountConcurrency(ctx context.Context, accountID int64) (int, error)
 	GetAccountConcurrencyBatch(ctx context.Context, accountIDs []int64) (map[int64]int, error)
 
-	// 账号等待队列（账号级）
-	IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error)
-	DecrementAccountWaitCount(ctx context.Context, accountID int64) error
-	GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error)
-
 	// 用户槽位管理
 	// 键格式: concurrency:user:{userID}（有序集合，成员为 requestID）
 	AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error)
 	ReleaseUserSlot(ctx context.Context, userID int64, requestID string) error
 	GetUserConcurrency(ctx context.Context, userID int64) (int, error)
-
-	// 等待队列计数（每次入队都会刷新 TTL，避免长时间排队时计数提前过期）
-	IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error)
-	DecrementWaitCount(ctx context.Context, userID int64) error
 
 	// 批量负载查询（只读）
 	GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error)
@@ -231,10 +222,20 @@ const (
 type ConcurrencyService struct {
 	cache ConcurrencyCache
 
+	waitQueuesOnce sync.Once
+	waitQueues     *SlotWaitQueueRegistry
+
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
 	accountLoadCache    map[string]cachedAccountLoadBatch
 	accountLoadGroup    singleflight.Group
+}
+
+func (s *ConcurrencyService) queueRegistry() *SlotWaitQueueRegistry {
+	s.waitQueuesOnce.Do(func() {
+		s.waitQueues = newSlotWaitQueueRegistry()
+	})
+	return s.waitQueues
 }
 
 type cachedAccountLoadBatch struct {
@@ -310,7 +311,16 @@ func (s *ConcurrencyService) SetAccountLoadBatchCacheTTL(ttl time.Duration) {
 type AcquireResult struct {
 	Acquired    bool
 	ReleaseFunc func() // Must be called when done (typically via defer)
+	// Reason 说明未取得槽位的原因：capacity_full 表示容量已满，
+	// waiters 表示进程内队列已有等待者、直接抢槽让位给队列。
+	Reason string
 }
+
+// 直接抢槽未成功的原因。
+const (
+	AcquireReasonCapacityFull = "capacity_full"
+	AcquireReasonWaiters      = "waiters"
+)
 
 type AccountWithConcurrency struct {
 	ID             int64
@@ -340,78 +350,242 @@ type UserLoadInfo struct {
 // If the account is at max concurrency, it waits until a slot is available or timeout.
 // Returns a release function that MUST be called when the request completes.
 func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int) (*AcquireResult, error) {
-	// If maxConcurrency is 0 or negative, no limit
-	if maxConcurrency <= 0 {
-		return &AcquireResult{
-			Acquired:    true,
-			ReleaseFunc: func() {}, // no-op
-		}, nil
-	}
-
-	// Generate unique request ID for this slot
-	requestID := generateRequestID()
-
-	acquired, err := s.cache.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
-	if err != nil {
-		return nil, err
-	}
-
-	if acquired {
-		return &AcquireResult{
-			Acquired: true,
-			ReleaseFunc: func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
-				}
-			},
-		}, nil
-	}
-
-	return &AcquireResult{
-		Acquired:    false,
-		ReleaseFunc: nil,
-	}, nil
+	return s.acquireSlotDirect(ctx, SlotTypeAccount, accountID, maxConcurrency)
 }
 
 // AcquireUserSlot attempts to acquire a concurrency slot for a user.
 // If the user is at max concurrency, it waits until a slot is available or timeout.
 // Returns a release function that MUST be called when the request completes.
 func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int) (*AcquireResult, error) {
-	// If maxConcurrency is 0 or negative, no limit
+	return s.acquireSlotDirect(ctx, SlotTypeUser, userID, maxConcurrency)
+}
+
+// acquireSlotDirect 执行一次直接抢槽。队列非空时让位给队首，返回 Reason=waiters。
+func (s *ConcurrencyService) acquireSlotDirect(ctx context.Context, slotType string, id int64, maxConcurrency int) (*AcquireResult, error) {
 	if maxConcurrency <= 0 {
 		return &AcquireResult{
 			Acquired:    true,
 			ReleaseFunc: func() {}, // no-op
 		}, nil
 	}
+	if s == nil || s.cache == nil {
+		return nil, errors.New("concurrency cache is unavailable")
+	}
 
-	// Generate unique request ID for this slot
+	queue := s.queueRegistry().queueFor(slotQueueKey{slotType: slotType, id: id})
+	if !queue.BeginTry() {
+		return &AcquireResult{Acquired: false, Reason: AcquireReasonWaiters}, nil
+	}
+	defer queue.EndTry()
+
 	requestID := generateRequestID()
-
-	acquired, err := s.cache.AcquireUserSlot(ctx, userID, maxConcurrency, requestID)
+	acquired, err := s.acquireSlotInCache(ctx, slotType, id, maxConcurrency, requestID)
 	if err != nil {
 		return nil, err
 	}
-
-	if acquired {
-		return &AcquireResult{
-			Acquired: true,
-			ReleaseFunc: func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseUserSlot(bgCtx, userID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release user slot for %d (req=%s): %v", userID, requestID, err)
-				}
-			},
-		}, nil
+	if !acquired {
+		return &AcquireResult{Acquired: false, Reason: AcquireReasonCapacityFull}, nil
 	}
-
 	return &AcquireResult{
-		Acquired:    false,
-		ReleaseFunc: nil,
+		Acquired:    true,
+		ReleaseFunc: s.slotReleaseFunc(slotType, id, requestID),
 	}, nil
+}
+
+func (s *ConcurrencyService) acquireSlotInCache(ctx context.Context, slotType string, id int64, maxConcurrency int, requestID string) (bool, error) {
+	if slotType == SlotTypeUser {
+		return s.cache.AcquireUserSlot(ctx, id, maxConcurrency, requestID)
+	}
+	return s.cache.AcquireAccountSlot(ctx, id, maxConcurrency, requestID)
+}
+
+func (s *ConcurrencyService) slotReleaseFunc(slotType string, id int64, requestID string) func() {
+	return func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.releaseSlotInCache(bgCtx, slotType, id, requestID); err != nil {
+			logger.LegacyPrintf("service.concurrency", "Warning: failed to release %s slot for %d (req=%s): %v", slotType, id, requestID, err)
+		}
+		s.NotifySlotReleased(slotType, id)
+	}
+}
+
+func (s *ConcurrencyService) releaseSlotInCache(ctx context.Context, slotType string, id int64, requestID string) error {
+	if slotType == SlotTypeUser {
+		return s.cache.ReleaseUserSlot(ctx, id, requestID)
+	}
+	return s.cache.ReleaseAccountSlot(ctx, id, requestID)
+}
+
+// cleanupSlotAttempt 在抢槽返回错误后 best-effort 清掉本次尝试可能已写入的槽位成员。
+func (s *ConcurrencyService) cleanupSlotAttempt(slotType string, id int64, requestID string) {
+	defer s.NotifySlotReleased(slotType, id)
+	if s == nil || s.cache == nil || requestID == "" {
+		return
+	}
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.releaseSlotInCache(bgCtx, slotType, id, requestID); err != nil {
+		logger.LegacyPrintf("service.concurrency", "Warning: failed to clean up %s slot attempt for %d (req=%s): %v", slotType, id, requestID, err)
+	}
+}
+
+// EnqueueSlotWaiter 把请求追加到进程内 FIFO 队列。达到 overflowMaxWaiting 时返回
+// ErrSlotWaitQueueFull；maxWaiting 是常规排队上限，供粘性队列压力判定。
+func (s *ConcurrencyService) EnqueueSlotWaiter(_ context.Context, slotType string, id int64, maxWaiting, overflowMaxWaiting int) (*SlotWaiter, error) {
+	if s == nil || s.cache == nil {
+		return nil, errors.New("concurrency cache is unavailable")
+	}
+	waiter, err := s.queueRegistry().Enqueue(slotType, id, maxWaiting, overflowMaxWaiting)
+	if err != nil {
+		return nil, err
+	}
+	logger.L().Debug("concurrency.slot_wait_enqueued",
+		zap.String("slot_type", slotType),
+		zap.Int64("slot_id", id),
+		zap.String("request_id", waiter.requestID),
+		zap.Int("depth", s.queueRegistry().QueueDepth(slotType, id)),
+	)
+	return waiter, nil
+}
+
+// TryAcquireWaiter 在等待者持有 turn 时用稳定 requestID 抢一次 Redis 槽位。
+func (s *ConcurrencyService) TryAcquireWaiter(ctx context.Context, waiter *SlotWaiter, maxConcurrency int) (*AcquireResult, error) {
+	if waiter == nil || waiter.queue == nil {
+		return nil, errors.New("nil slot waiter")
+	}
+	if s == nil || s.cache == nil {
+		s.CloseWaiter(waiter)
+		return nil, errors.New("concurrency cache is unavailable")
+	}
+	if maxConcurrency <= 0 {
+		s.CloseWaiter(waiter)
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		s.CloseWaiter(waiter)
+		return nil, err
+	}
+	type attemptResult struct {
+		acquired bool
+		err      error
+	}
+	resultCh := make(chan attemptResult)
+	// 取消后仍须等 Redis 尝试返回再清理，避免迟到写入留下槽位。
+	go func() {
+		acquired, err := waiter.queue.AcquireTurn(ctx, waiter, func(callCtx context.Context, requestID string) (bool, error) {
+			return s.acquireSlotInCache(callCtx, waiter.slotType, waiter.slotID, maxConcurrency, requestID)
+		})
+		if err != nil {
+			s.cleanupSlotAttempt(waiter.slotType, waiter.slotID, waiter.requestID)
+		}
+		select {
+		case resultCh <- attemptResult{acquired: acquired, err: err}:
+		case <-ctx.Done():
+			if acquired {
+				s.slotReleaseFunc(waiter.slotType, waiter.slotID, waiter.requestID)()
+			}
+		}
+	}()
+	var attempt attemptResult
+	select {
+	case <-ctx.Done():
+		s.CloseWaiter(waiter)
+		return nil, ctx.Err()
+	case attempt = <-resultCh:
+	}
+	if err := ctx.Err(); err != nil {
+		s.CloseWaiter(waiter)
+		if attempt.acquired {
+			go s.slotReleaseFunc(waiter.slotType, waiter.slotID, waiter.requestID)()
+		}
+		return nil, err
+	}
+	if attempt.err != nil {
+		return nil, attempt.err
+	}
+	if !attempt.acquired {
+		return &AcquireResult{Acquired: false, Reason: AcquireReasonCapacityFull}, nil
+	}
+	return &AcquireResult{
+		Acquired:    true,
+		ReleaseFunc: s.slotReleaseFunc(waiter.slotType, waiter.slotID, waiter.requestID),
+	}, nil
+}
+
+// CloseWaiter 把等待者移出队列；已成功出队或已关闭的等待者是空操作。
+func (s *ConcurrencyService) CloseWaiter(waiter *SlotWaiter) {
+	if waiter == nil || waiter.queue == nil {
+		return
+	}
+	waiter.queue.Close(waiter)
+}
+
+// NotifySlotReleased 在槽位释放后唤醒该队列的队首。
+func (s *ConcurrencyService) NotifySlotReleased(slotType string, id int64) {
+	if s == nil {
+		return
+	}
+	queue := s.queueRegistry().lookup(slotQueueKey{slotType: slotType, id: id})
+	if queue == nil {
+		return
+	}
+	queue.NotifyReleased()
+}
+
+func (s *ConcurrencyService) slotQueueDepth(slotType string, id int64) int {
+	if s == nil {
+		return 0
+	}
+	return s.queueRegistry().QueueDepth(slotType, id)
+}
+
+// AcquireSlotWithQueueWait 给 WS/Live 使用：入队后最多等待 timeout，超时或队列满
+// 返回 Acquired=false，不当作 Redis 错误。
+func (s *ConcurrencyService) AcquireSlotWithQueueWait(ctx context.Context, slotType string, id int64, maxConcurrency, maxWaiting, overflowMaxWaiting int, timeout time.Duration) (*AcquireResult, error) {
+	if maxConcurrency <= 0 {
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
+	}
+	if s == nil || s.cache == nil {
+		return nil, errors.New("concurrency cache is unavailable")
+	}
+	waitCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	waiter, err := s.EnqueueSlotWaiter(waitCtx, slotType, id, maxWaiting, overflowMaxWaiting)
+	if err != nil {
+		if errors.Is(err, ErrSlotWaitQueueFull) {
+			return &AcquireResult{Acquired: false, Reason: AcquireReasonWaiters}, nil
+		}
+		return nil, err
+	}
+	defer s.CloseWaiter(waiter)
+	for {
+		select {
+		case <-waitCtx.Done():
+			if parentErr := ctx.Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			return &AcquireResult{Acquired: false, Reason: AcquireReasonWaiters}, nil
+		case <-waiter.GrantCh():
+			result, acquireErr := s.TryAcquireWaiter(waitCtx, waiter, maxConcurrency)
+			if acquireErr != nil {
+				if waitCtx.Err() != nil {
+					if parentErr := ctx.Err(); parentErr != nil {
+						return nil, parentErr
+					}
+					return &AcquireResult{Acquired: false, Reason: AcquireReasonWaiters}, nil
+				}
+				return nil, acquireErr
+			}
+			if result.Acquired {
+				return result, nil
+			}
+		}
+	}
 }
 
 // TrackAPIKeySlot records one active request slot for an API key without
@@ -486,77 +660,17 @@ func zeroAPIKeyConcurrencyMap(apiKeyIDs []int64) map[int64]int {
 }
 
 // ============================================
-// Wait Queue Count Methods
+// Wait Queue Depth
 // ============================================
 
-// IncrementWaitCount attempts to increment the wait queue counter for a user.
-// Returns true if successful, false if the wait queue is full.
-// maxWait should be user.Concurrency + defaultExtraWaitSlots
-func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		// Redis not available, allow request
-		return true, nil
-	}
-
-	result, err := s.cache.IncrementWaitCount(ctx, userID, maxWait)
-	if err != nil {
-		// On error, allow the request to proceed (fail open)
-		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for user %d: %v", userID, err)
-		return true, nil
-	}
-	return result, nil
+// GetAccountWaitingCount 返回账号在进程内 FIFO 队列中的深度（含已持有 turn 的队首）。
+func (s *ConcurrencyService) GetAccountWaitingCount(_ context.Context, accountID int64) (int, error) {
+	return s.slotQueueDepth(SlotTypeAccount, accountID), nil
 }
 
-// DecrementWaitCount decrements the wait queue counter for a user.
-// Should be called when a request completes or exits the wait queue.
-func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int64) {
-	if s.cache == nil {
-		return
-	}
-
-	// Use background context to ensure decrement even if original context is cancelled
-	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := s.cache.DecrementWaitCount(bgCtx, userID); err != nil {
-		logger.LegacyPrintf("service.concurrency", "Warning: decrement wait count failed for user %d: %v", userID, err)
-	}
-}
-
-// IncrementAccountWaitCount increments the wait queue counter for an account.
-func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
-		return true, nil
-	}
-
-	result, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
-	if err != nil {
-		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
-		return true, nil
-	}
-	return result, nil
-}
-
-// DecrementAccountWaitCount decrements the wait queue counter for an account.
-func (s *ConcurrencyService) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
-	if s.cache == nil {
-		return
-	}
-
-	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := s.cache.DecrementAccountWaitCount(bgCtx, accountID); err != nil {
-		logger.LegacyPrintf("service.concurrency", "Warning: decrement wait count failed for account %d: %v", accountID, err)
-	}
-}
-
-// GetAccountWaitingCount gets current wait queue count for an account.
-func (s *ConcurrencyService) GetAccountWaitingCount(ctx context.Context, accountID int64) (int, error) {
-	if s.cache == nil {
-		return 0, nil
-	}
-	return s.cache.GetAccountWaitingCount(ctx, accountID)
+// GetUserWaitingCount 返回用户在进程内 FIFO 队列中的深度（含已持有 turn 的队首）。
+func (s *ConcurrencyService) GetUserWaitingCount(_ context.Context, userID int64) (int, error) {
+	return s.slotQueueDepth(SlotTypeUser, userID), nil
 }
 
 // CalculateMaxWait calculates the maximum wait queue size for a user
@@ -588,12 +702,16 @@ func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts 
 
 	ttl := time.Duration(s.accountLoadCacheTTL.Load())
 	if !allowCache || ttl <= 0 {
-		return s.fetchAccountsLoadBatch(ctx, accounts)
+		loadMap, err := s.fetchAccountsLoadBatch(ctx, accounts)
+		if err != nil {
+			return nil, err
+		}
+		return s.applyAccountQueueDepth(accounts, loadMap), nil
 	}
 
 	key := accountLoadBatchCacheKey(accounts)
 	if cached, ok := s.getCachedAccountLoadBatch(key, time.Now()); ok {
-		return cached, nil
+		return s.applyAccountQueueDepth(accounts, cached), nil
 	}
 
 	value, err, _ := s.accountLoadGroup.Do(key, func() (any, error) {
@@ -616,7 +734,26 @@ func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts 
 	if loadMap == nil {
 		return map[int64]*AccountLoadInfo{}, nil
 	}
-	return loadMap, nil
+	return s.applyAccountQueueDepth(accounts, loadMap), nil
+}
+
+// applyAccountQueueDepth 用进程内队列深度覆盖等待数并重算负载率。
+// 返回新 map，保证 TTL 缓存中的对象保持只读。
+func (s *ConcurrencyService) applyAccountQueueDepth(accounts []AccountWithConcurrency, loadMap map[int64]*AccountLoadInfo) map[int64]*AccountLoadInfo {
+	result := make(map[int64]*AccountLoadInfo, len(accounts))
+	for _, account := range accounts {
+		info := &AccountLoadInfo{AccountID: account.ID}
+		if existing, ok := loadMap[account.ID]; ok && existing != nil {
+			*info = *existing
+		}
+		info.WaitingCount = s.slotQueueDepth(SlotTypeAccount, account.ID)
+		info.LoadRate = 0
+		if account.MaxConcurrency > 0 {
+			info.LoadRate = (info.CurrentConcurrency + info.WaitingCount) * 100 / account.MaxConcurrency
+		}
+		result[account.ID] = info
+	}
+	return result
 }
 
 func (s *ConcurrencyService) fetchAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
@@ -709,7 +846,29 @@ func (s *ConcurrencyService) GetUsersLoadBatch(ctx context.Context, users []User
 	if s.cache == nil {
 		return map[int64]*UserLoadInfo{}, nil
 	}
-	return s.cache.GetUsersLoadBatch(ctx, users)
+	loadMap, err := s.cache.GetUsersLoadBatch(ctx, users)
+	if err != nil {
+		return nil, err
+	}
+	return s.applyUserQueueDepth(users, loadMap), nil
+}
+
+// applyUserQueueDepth 用进程内队列深度覆盖用户等待数并重算负载率。
+func (s *ConcurrencyService) applyUserQueueDepth(users []UserWithConcurrency, loadMap map[int64]*UserLoadInfo) map[int64]*UserLoadInfo {
+	result := make(map[int64]*UserLoadInfo, len(users))
+	for _, user := range users {
+		info := &UserLoadInfo{UserID: user.ID}
+		if existing, ok := loadMap[user.ID]; ok && existing != nil {
+			*info = *existing
+		}
+		info.WaitingCount = s.slotQueueDepth(SlotTypeUser, user.ID)
+		info.LoadRate = 0
+		if user.MaxConcurrency > 0 {
+			info.LoadRate = (info.CurrentConcurrency + info.WaitingCount) * 100 / user.MaxConcurrency
+		}
+		result[user.ID] = info
+	}
+	return result
 }
 
 // CleanupExpiredAccountSlots removes expired slots for one account (background task).

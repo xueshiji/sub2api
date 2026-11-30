@@ -264,7 +264,6 @@ func TestSelectAccountWithSchedulerForImages_SpilloverToRestrictedAccountKeepsSt
 			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 81131}}
 			concurrency := schedulerTestConcurrencyCache{
 				acquireResults: map[int64]bool{81131: false},
-				waitCounts:     map[int64]int{81131: 3},
 				loadMap:        map[int64]*AccountLoadInfo{81131: {AccountID: 81131, LoadRate: 100, WaitingCount: 3}},
 			}
 			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, concurrency)
@@ -296,7 +295,6 @@ func TestSelectAccountWithSchedulerForImages_SpilloverWithoutBindingBindsServedA
 			cache := &schedulerTestGatewayCache{}
 			concurrency := schedulerTestConcurrencyCache{
 				acquireResults: map[int64]bool{81141: false},
-				waitCounts:     map[int64]int{81141: 3},
 				loadMap:        map[int64]*AccountLoadInfo{81141: {AccountID: 81141, LoadRate: 100, WaitingCount: 3}},
 			}
 			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, concurrency)
@@ -326,7 +324,6 @@ func TestSelectAccountWithSchedulerForImages_SpilloverReplacesClearedStaleBindin
 			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 81163}}
 			concurrency := schedulerTestConcurrencyCache{
 				acquireResults: map[int64]bool{81161: false},
-				waitCounts:     map[int64]int{81161: 3},
 				loadMap:        map[int64]*AccountLoadInfo{81161: {AccountID: 81161, LoadRate: 100, WaitingCount: 3}},
 			}
 			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, concurrency)
@@ -355,7 +352,6 @@ func TestSelectAccountWithSchedulerForImages_AllPassesQueuedKeepBindingOnReturne
 			cache := &schedulerTestGatewayCache{}
 			concurrency := schedulerTestConcurrencyCache{
 				acquireResults: map[int64]bool{81171: false, 81172: false},
-				waitCounts:     map[int64]int{81171: 3, 81172: 3},
 				loadMap: map[int64]*AccountLoadInfo{
 					81171: {AccountID: 81171, LoadRate: 100, WaitingCount: 3},
 					81172: {AccountID: 81172, LoadRate: 100, WaitingCount: 3},

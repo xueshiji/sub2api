@@ -97,10 +97,11 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		return
 	}
 
-	userRelease, acquired, err := h.concurrencyHelper.TryAcquireUserSlot(
+	userRelease, acquired, err := h.concurrencyHelper.AcquireUserSlotWithQueueWait(
 		c.Request.Context(),
 		subject.UserID,
 		subject.Concurrency,
+		service.LiveSlotWaitTimeout,
 	)
 	if err != nil {
 		h.errorResponse(c, http.StatusServiceUnavailable, "api_error", "Live concurrency unavailable")
