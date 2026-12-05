@@ -234,7 +234,7 @@ func TestHandleCCStreamingFromAnthropic_PingNotCountedAsFirstToken(t *testing.T)
 
 	svc := &GatewayService{}
 	startTime := time.Now()
-	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "k3", "k3", nil, startTime, true)
+	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "k3", "k3", nil, startTime)
 	_ = pr.Close()
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -271,7 +271,7 @@ func TestHandleCCStreamingFromAnthropic_EventNameFallbackForMissingType(t *testi
 
 	svc := &GatewayService{}
 	startTime := time.Now()
-	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "k3", "k3", nil, startTime, true)
+	result, err := svc.handleCCStreamingFromAnthropic(resp, c, "k3", "k3", nil, startTime)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, result.FirstTokenMs, "data 缺顶层 type 时应回落 event 行事件名记录首 token")

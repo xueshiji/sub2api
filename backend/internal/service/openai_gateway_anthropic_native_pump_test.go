@@ -341,7 +341,7 @@ func TestCCStreamingFromNativeAnthropic_PingNotCountedAsFirstToken(t *testing.T)
 	defer func() { _ = pr.Close() }()
 
 	start := time.Now()
-	res, err := svc.handleCCStreamingFromNativeAnthropic(resp, c, "glm-4.7", "glm-4.7", "glm-4.7", nil, start, true)
+	res, err := svc.handleCCStreamingFromNativeAnthropic(resp, c, "glm-4.7", "glm-4.7", "glm-4.7", nil, start)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

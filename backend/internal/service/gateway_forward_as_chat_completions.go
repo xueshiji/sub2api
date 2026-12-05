@@ -528,10 +528,6 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if !ok {
 			continue
 		}
-		// ping 保活事件不产出内容，不进入转换状态机。
-		if eventName == "ping" {
-			continue
-		}
 
 		dataLine, ok := stream.nextLine()
 		if !ok {

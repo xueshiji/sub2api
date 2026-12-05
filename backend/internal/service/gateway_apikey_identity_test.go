@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -17,10 +18,11 @@ import (
 
 const (
 	testAPIKeyAccountID      = 42
-	testAPIKeyFingerprintUA  = "claude-cli/2.1.22 (external, cli)"
 	testAPIKeyFingerprintEnv = "MacOSX"
 	testAPIKeyClientID       = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
+
+var testAPIKeyFingerprintUA = claude.DefaultUserAgent()
 
 func newAPIKeyIdentityTestService(t *testing.T) (*GatewayService, *stubIdentityCache) {
 	t.Helper()
@@ -151,7 +153,7 @@ func TestAnthropicAPIKeyPassthrough_ClaudeCodeRequest_SyncsBillingHeaderVersion(
 	_, wireBody, err := svc.buildUpstreamRequestAnthropicAPIKeyPassthrough(ctx, c, account, body, "sk-upstream-key")
 	require.NoError(t, err)
 
-	require.Contains(t, gjson.GetBytes(wireBody, "system.0.text").String(), "cc_version=2.1.22", "billing cc_version must follow the fingerprint User-Agent version")
+	require.Contains(t, gjson.GetBytes(wireBody, "system.0.text").String(), "cc_version="+claude.EffectiveCLIVersion(), "billing cc_version must follow the fingerprint User-Agent version")
 }
 
 func TestBuildUpstreamRequest_AnthropicAPIKey_ClaudeCodeRequest_AppliesIdentity(t *testing.T) {
