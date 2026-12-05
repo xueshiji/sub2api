@@ -574,7 +574,7 @@ export default {
         }
       },
       peakStats: {
-        subtitle: 'Credits are scaled by each subscription group\'s peak-hours multiplier; discounted upstream models are reduced by their multipliers',
+        subtitle: 'Counts only GLM-5.4 / GLM-5.3 / GLM-5.3-Flash using official model credit rates; 100% peak (Mon–Fri 14:00–18:00 UTC+8), 50% off-peak, 50% promo on Flash (Nov 24–Dec 24)',
         userCount: '{count} users',
         exportHtml: 'Export HTML',
         openReport: 'Open report in new tab',

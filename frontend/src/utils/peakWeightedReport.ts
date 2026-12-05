@@ -11,23 +11,30 @@ const escapeHtml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 
-// 积分口径：非高峰单价按每 M tokens 计，高峰时段按所属分组高峰倍率放大，
-// 即消耗积分 = 加权输入×345 + 加权缓存命中×85 + 加权输出×1200（每 M）
-const CREDIT_PRICES_PER_M = { input: 345, cacheRead: 85, output: 1200 } as const
-const WEEKLY_CREDIT_QUOTA = 155000
-// 上游命中折扣表的模型按统一乘数折减积分；乘数须全表统一，后端 discounted_* 拆分列
-// 按单一乘数设计，变更模型集合或乘数时须同步后端 GetPeakWeightedTokenStats 的 SQL
-const CREDIT_DISCOUNT_MODELS = ['glm-5.3-flash'] as const
-const CREDIT_DISCOUNT_FACTOR = 1 / 3
+interface CreditCoeffs {
+  input: number
+  cacheRead: number
+  output: number
+}
 
-// 乘数展示为 1/N 形式（1/3 经 IEEE754 往返不整，用容差取整）
-const discountFactorLabel = (() => {
-  const reciprocal = 1 / CREDIT_DISCOUNT_FACTOR
-  const rounded = Math.round(reciprocal)
-  return Math.abs(reciprocal - rounded) < 1e-9 ? `1/${rounded}` : String(CREDIT_DISCOUNT_FACTOR)
-})()
-const discountBadgeText = CREDIT_DISCOUNT_MODELS
-  .map((m) => `上游 ${m.toUpperCase()} 积分 ×${discountFactorLabel}`)
+// 官方模型积分抵扣系数（基础积分 = (input*Input系数 + cache_read*Cached系数 + output*Output系数) / 10000）；
+// 高峰时段（周一至周五 14:00-18:00 UTC+8）按 100% 抵扣，非高峰时段（含周末全天）按 50% 抵扣；
+// GLM-5.3-Flash 于 2026-11-24 至 2026-12-24（UTC+8）命中限时活动（in_promo）再按 50% 结算；
+// 仅统计表内模型，须与后端 peakWeightedAllowedModelClause 一致。
+const MODEL_CREDIT_COEFFS: ReadonlyArray<{ model: string; label: string; coeffs: CreditCoeffs }> = [
+  { model: 'glm-5.4', label: 'GLM-5.4', coeffs: { input: 4.6, cacheRead: 1.1, output: 16 } },
+  { model: 'glm-5.3', label: 'GLM-5.3', coeffs: { input: 6.9, cacheRead: 1.7, output: 24 } },
+  { model: 'glm-5.3-flash', label: 'GLM-5.3-Flash', coeffs: { input: 2.3, cacheRead: 0.56, output: 8 } },
+]
+const MODEL_CREDIT_COEFF_MAP: Record<string, CreditCoeffs> = Object.fromEntries(
+  MODEL_CREDIT_COEFFS.map((m) => [m.model, m.coeffs])
+)
+const OFFPEAK_DISCOUNT = 0.5
+const PROMO_DISCOUNT = 0.5
+const WEEKLY_CREDIT_QUOTA = 155000
+
+const pricingBadgeText = MODEL_CREDIT_COEFFS
+  .map((m) => `${m.label} ${m.coeffs.input}/${m.coeffs.cacheRead}/${m.coeffs.output}`)
   .join(' · ')
 
 export interface PeakWeightedReportOptions {
@@ -42,27 +49,13 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
     user_id: d.user_id,
     label: escapeHtml(d.user_label),
     original: d.total_tokens,
-    input_tokens: d.input_tokens,
-    cache_read: d.cache_read_tokens,
-    output_tokens: d.output_tokens,
-    peak_input: d.peak_input_tokens,
-    peak_cache_read: d.peak_cache_read_tokens,
-    peak_output: d.peak_output_tokens,
-    weighted_input: d.weighted_input_tokens,
-    weighted_cache_read: d.weighted_cache_read_tokens,
-    weighted_output: d.weighted_output_tokens,
-    disc_weighted_input: d.discounted_weighted_input_tokens,
-    disc_weighted_cache_read: d.discounted_weighted_cache_read_tokens,
-    disc_weighted_output: d.discounted_weighted_output_tokens,
-    disc_offpeak_input: d.discounted_offpeak_input_tokens,
-    disc_offpeak_cache_read: d.discounted_offpeak_cache_read_tokens,
-    disc_offpeak_output: d.discounted_offpeak_output_tokens,
     request_count: d.requests,
   }))
   const modelDetails = details.map((m) => ({
     user_id: m.user_id,
     model: escapeHtml(m.model),
     in_peak: m.in_peak,
+    in_promo: Boolean(m.in_promo),
     cache_read: m.cache_read_tokens,
     input: m.input_tokens,
     output: m.output_tokens,
@@ -275,12 +268,12 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
 <div class="header">
   <div class="header-inner">
     <h1>积分使用统计报告${titleSuffix}</h1>
-    <p class="subtitle">用户调用量、积分消耗与请求频次分析 · 积分按订阅分组配置的高峰时段倍率放大</p>
+    <p class="subtitle">用户调用量、积分消耗与请求频次分析 · 非高峰时段按基础积分 50% 抵扣</p>
     <div class="meta-row">
       <span class="badge"><span class="dot"></span> 统计周期：<span id="reportRange">—</span></span>
       <span class="badge">时区：<span id="reportTz">—</span></span>
-      <span class="badge">积分单价（每M）：输入 ${CREDIT_PRICES_PER_M.input} · 缓存命中 ${CREDIT_PRICES_PER_M.cacheRead} · 输出 ${CREDIT_PRICES_PER_M.output}，高峰按分组倍率放大</span>
-      <span class="badge">积分折扣：${discountBadgeText}</span>
+      <span class="badge">抵扣系数（每万 tokens，输入/缓存/输出）：${pricingBadgeText}</span>
+      <span class="badge">高峰（周一至周五 14:00–18:00 UTC+8）100% · 非高峰 50% · GLM-5.3-Flash 11/24–12/24 限时 5 折</span>
       <span class="badge">周积分额度：${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} /席位</span>
     </div>
   </div>
@@ -331,7 +324,7 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
   </div>
   <div class="section">
     <h2 class="section-title"><span class="bar"></span>完整数据明细</h2>
-    <p class="section-desc">非高峰 / 高峰按所属订阅分组的高峰窗口划分（仅周一至周五生效，周末全部计入非高峰），模型列取上游模型（模型映射后的最终上游请求模型），token 为原始未加权量。周额度消耗 = 消耗积分 ÷ ${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} × 100%，其中消耗积分 = 加权输入×${CREDIT_PRICES_PER_M.input} + 加权缓存命中×${CREDIT_PRICES_PER_M.cacheRead} + 加权输出×${CREDIT_PRICES_PER_M.output}（每 M tokens，高峰量已乘分组倍率），${discountBadgeText}。表中 token 各列单位均为 M（百万 tokens），平均 Token 为单次请求的原始 token 数。</p>
+    <p class="section-desc">高峰时段固定为周一至周五 14:00–18:00（UTC+8），按基础积分 100% 抵扣；其余时间（含周末全天）为非高峰时段，按基础积分 50% 抵扣。GLM-5.3-Flash 于 2026-11-24 至 2026-12-24（UTC+8）限时按原抵扣系数的 50% 结算（与非高峰 50% 叠加）。模型列取上游模型（模型映射后的最终上游请求模型），token 为原始量。周额度消耗 = 消耗积分 ÷ ${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} × 100%，基础积分 = （输入 × Input 系数 + 缓存命中 × Cached Input 系数 + 输出 × Output 系数）÷ 10,000（原系数：${pricingBadgeText}），仅统计上述模型。表中 token 各列单位均为 M（百万 tokens），平均 Token 为单次请求的原始 token 数。</p>
     <div class="table-card">
       <div class="table-toolbar">
         <div class="search-box">
@@ -363,53 +356,59 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
 
 <script>
 var REPORT = ${payload};
-var PRICE = { input: ${CREDIT_PRICES_PER_M.input}, cacheRead: ${CREDIT_PRICES_PER_M.cacheRead}, output: ${CREDIT_PRICES_PER_M.output} };
+var MODEL_COEFFS = ${JSON.stringify(MODEL_CREDIT_COEFF_MAP)};
+var OFFPEAK_DISCOUNT = ${OFFPEAK_DISCOUNT};
+var PROMO_DISCOUNT = ${PROMO_DISCOUNT};
 var WEEKLY_QUOTA = ${WEEKLY_CREDIT_QUOTA};
-var DISCOUNT = ${CREDIT_DISCOUNT_FACTOR};
 var HEAVY_QUOTA_PCT = 25;
 // 明细列的度量与顺序，须与表头/单元格渲染一致
 var METRICS = [['cache_read', '缓存'], ['input', '输入'], ['output', '输出']];
+function coeffOf(model) {
+  return MODEL_COEFFS[String(model || '').toLowerCase()] || null;
+}
+
+// 模型分组明细与按官方抵扣系数累计积分：仅统计 MODEL_COEFFS 中的模型，模型列按全量 token 降序展开（宽表全量 + 横向滚动）
+var modelVolume = {};
+var detailsByUser = {};
+var creditsByUser = {};
+REPORT.model_details.forEach(function (m) {
+  var p = coeffOf(m.model);
+  if (!p) return;
+  if (!detailsByUser[m.user_id]) detailsByUser[m.user_id] = {};
+  var byModel = detailsByUser[m.user_id];
+  if (!byModel[m.model]) {
+    byModel[m.model] = { offpeak: { cache_read: 0, input: 0, output: 0 }, peak: { cache_read: 0, input: 0, output: 0 } };
+  }
+  if (modelVolume[m.model] === undefined) modelVolume[m.model] = 0;
+  var slot = m.in_peak ? 'peak' : 'offpeak';
+  byModel[m.model][slot].cache_read += m.cache_read;
+  byModel[m.model][slot].input += m.input;
+  byModel[m.model][slot].output += m.output;
+  modelVolume[m.model] += m.cache_read + m.input + m.output;
+
+  if (!creditsByUser[m.user_id]) creditsByUser[m.user_id] = { offpeak: 0, peak: 0 };
+  var baseCredits = (m.input * p.input + m.cache_read * p.cacheRead + m.output * p.output) / 10000;
+  var factor = (m.in_peak ? 1 : OFFPEAK_DISCOUNT) * (m.in_promo ? PROMO_DISCOUNT : 1);
+  creditsByUser[m.user_id][slot] += baseCredits * factor;
+});
+var models = Object.keys(modelVolume).sort(function (a, b) { return modelVolume[b] - modelVolume[a]; });
 var rawData = REPORT.rows.map(function (r) {
-  var fullCredits = (r.weighted_input * PRICE.input + r.weighted_cache_read * PRICE.cacheRead + r.weighted_output * PRICE.output) / 1e6;
-  var discBase = (r.disc_weighted_input * PRICE.input + r.disc_weighted_cache_read * PRICE.cacheRead + r.disc_weighted_output * PRICE.output) / 1e6;
-  var credits = fullCredits - discBase * (1 - DISCOUNT);
-  // 非高峰积分：非折扣模型按非高峰原始量 × 单价，折扣模型部分再乘折扣；高峰积分 = 总积分 - 非高峰积分
-  var offIn = (r.input_tokens - r.peak_input) - r.disc_offpeak_input;
-  var offCache = (r.cache_read - r.peak_cache_read) - r.disc_offpeak_cache_read;
-  var offOut = (r.output_tokens - r.peak_output) - r.disc_offpeak_output;
-  var offFull = (offIn * PRICE.input + offCache * PRICE.cacheRead + offOut * PRICE.output) / 1e6;
-  var offDiscBase = (r.disc_offpeak_input * PRICE.input + r.disc_offpeak_cache_read * PRICE.cacheRead + r.disc_offpeak_output * PRICE.output) / 1e6;
-  var offpeakCredits = offFull + offDiscBase * DISCOUNT;
+  var c = creditsByUser[r.user_id] || { offpeak: 0, peak: 0 };
+  var offpeakCredits = c.offpeak;
+  var peakCredits = c.peak;
+  var credits = offpeakCredits + peakCredits;
   return {
     user_label: r.label,
     original: r.original / 1e6,
     credits: credits,
     offpeak_credits: offpeakCredits,
-    peak_credits: credits - offpeakCredits,
+    peak_credits: peakCredits,
     quota_pct: WEEKLY_QUOTA > 0 ? (credits / WEEKLY_QUOTA) * 100 : 0,
     request_count: r.request_count,
     ctxLen: r.request_count > 0 ? r.original / r.request_count : 0,
     cells: {},
   };
 });
-
-// 模型分组明细：模型列按全量 token 降序展开（宽表全量 + 横向滚动）
-var modelVolume = {};
-var detailsByUser = {};
-REPORT.model_details.forEach(function (m) {
-  if (!detailsByUser[m.user_id]) detailsByUser[m.user_id] = {};
-  var byModel = detailsByUser[m.user_id];
-  if (!byModel[m.model]) {
-    byModel[m.model] = { offpeak: { cache_read: 0, input: 0, output: 0 }, peak: { cache_read: 0, input: 0, output: 0 } };
-    modelVolume[m.model] = 0;
-  }
-  var slot = m.in_peak ? 'peak' : 'offpeak';
-  byModel[m.model][slot].cache_read += m.cache_read;
-  byModel[m.model][slot].input += m.input;
-  byModel[m.model][slot].output += m.output;
-  modelVolume[m.model] += m.cache_read + m.input + m.output;
-});
-var models = Object.keys(modelVolume).sort(function (a, b) { return modelVolume[b] - modelVolume[a]; });
 rawData.forEach(function (d, idx) {
   var byModel = detailsByUser[REPORT.rows[idx].user_id] || {};
   models.forEach(function (model, mi) {
@@ -470,8 +469,8 @@ var kpis = [
   { label: '总用户数', value: totalUsers, unit: '人', hint: '活跃调用账户', icon: '👥', bg: '#dbeafe', color: '#2563eb' },
   { label: '总请求次数', value: fmt(totalRequests), unit: '次', hint: '人均 ' + fmt(avgRequests) + ' 次', icon: '🔄', bg: '#d1fae5', color: '#059669' },
   { label: '周额度消耗总计', value: fmt(Math.round(totalCredits)), unit: '积分', hint: '折合 ' + (WEEKLY_QUOTA > 0 ? (totalCredits / WEEKLY_QUOTA).toFixed(2) : '—') + ' 个周额度（' + fmt(WEEKLY_QUOTA) + ' 积分/席位/周）', icon: '💳', bg: '#d1fae5', color: '#059669' },
-  { label: '非高峰积分总计', value: fmt(Math.round(totalOffpeakCredits)), unit: '积分', hint: '未落入高峰窗口的消耗，周末全部计入非高峰', icon: '🌙', bg: '#e0f2fe', color: '#0284c7' },
-  { label: '高峰积分总计', value: fmt(Math.round(totalPeakCredits)), unit: '积分', hint: '高峰窗口消耗，已按分组倍率放大', icon: '☀️', bg: '#fef3c7', color: '#d97706' },
+  { label: '非高峰积分总计', value: fmt(Math.round(totalOffpeakCredits)), unit: '积分', hint: '非高峰时段（含周末全天），按基础积分 50% 抵扣', icon: '🌙', bg: '#e0f2fe', color: '#0284c7' },
+  { label: '高峰积分总计', value: fmt(Math.round(totalPeakCredits)), unit: '积分', hint: '周一至周五 14:00–18:00 (UTC+8)，按基础积分 100% 抵扣', icon: '☀️', bg: '#fef3c7', color: '#d97706' },
   { label: '重度用户', value: heavyUsers, unit: '人', hint: '周额度消耗 ≥ ' + HEAVY_QUOTA_PCT + '%', icon: '📊', bg: '#fef3c7', color: '#d97706' },
 ];
 document.getElementById('kpiGrid').innerHTML = kpis.map(function (k) {

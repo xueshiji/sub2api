@@ -571,7 +571,7 @@ export default {
         }
       },
       peakStats: {
-        subtitle: '积分按订阅分组配置的高峰时段倍率放大，上游折扣模型按乘数折减',
+        subtitle: '仅统计 GLM-5.4 / GLM-5.3 / GLM-5.3-Flash，按官方分模型抵扣系数计价；高峰（周一至周五 14:00–18:00 UTC+8）100%，非高峰 50%，Flash 11/24–12/24 限时 5 折',
         userCount: '共 {count} 位用户',
         exportHtml: '导出 HTML',
         openReport: '在新标签页打开报告',

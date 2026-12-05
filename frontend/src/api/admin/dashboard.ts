@@ -207,25 +207,13 @@ export interface PeakWeightedTokenItem {
   input_tokens: number
   output_tokens: number
   requests: number
-  peak_input_tokens: number
-  peak_cache_read_tokens: number
-  peak_output_tokens: number
-  weighted_input_tokens: number
-  weighted_cache_read_tokens: number
-  weighted_output_tokens: number
-  // 上游模型命中积分折扣的量：加权量用于折扣后总积分，非高峰原始量用于高峰/非高峰积分拆分
-  discounted_weighted_input_tokens: number
-  discounted_weighted_cache_read_tokens: number
-  discounted_weighted_output_tokens: number
-  discounted_offpeak_input_tokens: number
-  discounted_offpeak_cache_read_tokens: number
-  discounted_offpeak_output_tokens: number
 }
 
 export interface PeakWeightedModelDetail {
   user_id: number
   model: string
   in_peak: boolean
+  in_promo?: boolean
   cache_read_tokens: number
   input_tokens: number
   output_tokens: number

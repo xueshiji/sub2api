@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
@@ -719,19 +718,20 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 	return results, nil
 }
 
-// GetPeakWeightedTokenStats 统计时间范围内每用户的 token 用量。高峰时段与倍率不预设，
-// 逐行取所属订阅分组的配置（subscription_type / peak_rate_enabled / peak_start /
-// peak_end / peak_rate_multiplier）：请求时刻（服务配置时区）落在所属分组高峰窗口内时，
-// 该行 token 按分组倍率加权，仅周一至周五生效（周六/周日不加权），用于评估峰值资源
-// 占用。同时返回高峰窗口内的原始 input/cache_read/output 及其加权量，供积分消耗
-// （非高峰单价 × 加权量）计算；上游命中积分折扣模型的量单独拆出加权量与非高峰
-// 原始量，折扣乘数由前端积分口径应用。筛选维度与用户明细分解一致。
+// peakWeightedAllowedModelClause 限定积分统计仅纳入白名单上游模型，须与前端 peakWeightedReport.ts 的系数表一致。
+const peakWeightedAllowedModelClause = "LOWER(COALESCE(NULLIF(TRIM(ul.upstream_model), ''), ul.model)) IN ('glm-5.4', 'glm-5.3', 'glm-5.3-flash')"
+
+// officialPeakCondition 按官方固定口径判定高峰时段：每周一至周五 14:00-18:00（UTC+8 / Asia/Shanghai），
+// 不耦合分组自定义高峰配置；非高峰时段（含周末全天）按基础积分的 50% 抵扣。
+const officialPeakCondition = "EXTRACT(ISODOW FROM ul.created_at AT TIME ZONE 'Asia/Shanghai') < 6 AND to_char(ul.created_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') >= '14:00' AND to_char(ul.created_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') < '18:00'"
+
+// flashPromoCondition 判定 GLM-5.3-Flash 限时 5 折活动窗口：2026-11-24 至 2026-12-24（UTC+8，含 12/24 全天）。
+const flashPromoCondition = "LOWER(COALESCE(NULLIF(TRIM(ul.upstream_model), ''), ul.model)) = 'glm-5.3-flash' AND ul.created_at >= TIMESTAMPTZ '2026-11-24 00:00:00+08:00' AND ul.created_at < TIMESTAMPTZ '2026-12-25 00:00:00+08:00'"
+
+// GetPeakWeightedTokenStats 统计时间范围内每用户的 token 用量（仅统计白名单上游模型）。
+// 高峰时段按官方固定规则（周一至周五 14:00-18:00 UTC+8）判定，高峰按 100%、非高峰（含周末全天）按 50% 折算。
+// 筛选维度与用户明细分解一致。
 func (r *usageLogRepository) GetPeakWeightedTokenStats(ctx context.Context, startTime, endTime time.Time, dim usagestats.UserBreakdownDimension) (results []usagestats.PeakWeightedTokenItem, err error) {
-	// CASE 必须在 SUM 内部逐行判定，高峰窗口判定在 scoped CTE 中只写一次；peak_start/
-	// peak_end 允许 H:MM 一位小时，须 lpad 补零到 5 位后字典序才与时间序一致；仅订阅
-	// 类型分组参与加权，周六/周日不加权，与计费侧 Group.PeakMultiplierAt 口径一致。
-	// is_discounted 的模型集合与统一乘数须同前端 peakWeightedReport.ts 的积分折扣表
-	// 保持一致（当前仅 glm-5.3-flash，乘数 1/3）。
 	query := `
 		WITH scoped AS (
 			SELECT
@@ -740,18 +740,11 @@ func (r *usageLogRepository) GetPeakWeightedTokenStats(ctx context.Context, star
 				ul.output_tokens,
 				ul.cache_creation_tokens,
 				ul.cache_read_tokens,
-				g.peak_rate_multiplier AS peak_multiplier,
-				CASE
-					WHEN g.peak_rate_enabled AND g.subscription_type = 'subscription' AND g.peak_start <> '' AND g.peak_end <> ''
-						AND EXTRACT(ISODOW FROM ul.created_at AT TIME ZONE $3) < 6
-						AND to_char(ul.created_at AT TIME ZONE $3, 'HH24:MI') >= lpad(g.peak_start, 5, '0')
-						AND to_char(ul.created_at AT TIME ZONE $3, 'HH24:MI') < lpad(g.peak_end, 5, '0')
-					THEN true ELSE false END AS in_peak,
-				LOWER(COALESCE(NULLIF(TRIM(ul.upstream_model), ''), ul.model)) IN ('glm-5.3-flash') AS is_discounted
+				CASE WHEN ` + officialPeakCondition + ` THEN true ELSE false END AS in_peak
 			FROM usage_logs ul
-			LEFT JOIN groups g ON g.id = NULLIF(ul.group_id, 0)
-			WHERE ul.created_at >= $1 AND ul.created_at < $2`
-	args := []any{startTime, endTime, timezone.Name()}
+			WHERE ul.created_at >= $1 AND ul.created_at < $2
+				AND ` + peakWeightedAllowedModelClause
+	args := []any{startTime, endTime}
 	query, args = appendPeakWeightedDimFilters(query, args, dim)
 
 	query += `
@@ -759,23 +752,11 @@ func (r *usageLogRepository) GetPeakWeightedTokenStats(ctx context.Context, star
 		SELECT
 			s.user_id,
 			COALESCE(NULLIF(u.username, ''), u.email, 'user#' || s.user_id) AS user_label,
-			COALESCE(SUM((s.input_tokens + s.output_tokens + s.cache_creation_tokens + s.cache_read_tokens) * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END), 0) AS weighted_tokens,
+			COALESCE(SUM((s.input_tokens + s.output_tokens + s.cache_creation_tokens + s.cache_read_tokens) * CASE WHEN s.in_peak THEN 1.0 ELSE 0.5 END), 0) AS weighted_tokens,
 			COALESCE(SUM(s.input_tokens + s.output_tokens + s.cache_creation_tokens + s.cache_read_tokens), 0) AS total_tokens,
 			COALESCE(SUM(s.cache_read_tokens), 0) AS cache_read_tokens,
 			COALESCE(SUM(s.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(s.output_tokens), 0) AS output_tokens,
-			COALESCE(SUM(s.input_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END), 0) AS weighted_input_tokens,
-			COALESCE(SUM(s.cache_read_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END), 0) AS weighted_cache_read_tokens,
-			COALESCE(SUM(s.output_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END), 0) AS weighted_output_tokens,
-			COALESCE(SUM(s.input_tokens) FILTER (WHERE s.in_peak), 0) AS peak_input_tokens,
-			COALESCE(SUM(s.cache_read_tokens) FILTER (WHERE s.in_peak), 0) AS peak_cache_read_tokens,
-			COALESCE(SUM(s.output_tokens) FILTER (WHERE s.in_peak), 0) AS peak_output_tokens,
-			COALESCE(SUM(s.input_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END) FILTER (WHERE s.is_discounted), 0) AS discounted_weighted_input_tokens,
-			COALESCE(SUM(s.cache_read_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END) FILTER (WHERE s.is_discounted), 0) AS discounted_weighted_cache_read_tokens,
-			COALESCE(SUM(s.output_tokens * CASE WHEN s.in_peak THEN s.peak_multiplier ELSE 1 END) FILTER (WHERE s.is_discounted), 0) AS discounted_weighted_output_tokens,
-			COALESCE(SUM(s.input_tokens) FILTER (WHERE s.is_discounted AND NOT s.in_peak), 0) AS discounted_offpeak_input_tokens,
-			COALESCE(SUM(s.cache_read_tokens) FILTER (WHERE s.is_discounted AND NOT s.in_peak), 0) AS discounted_offpeak_cache_read_tokens,
-			COALESCE(SUM(s.output_tokens) FILTER (WHERE s.is_discounted AND NOT s.in_peak), 0) AS discounted_offpeak_output_tokens,
 			COUNT(*) AS requests
 		FROM scoped s
 		LEFT JOIN users u ON u.id = s.user_id
@@ -804,18 +785,6 @@ func (r *usageLogRepository) GetPeakWeightedTokenStats(ctx context.Context, star
 			&row.CacheReadTokens,
 			&row.InputTokens,
 			&row.OutputTokens,
-			&row.WeightedInputTokens,
-			&row.WeightedCacheReadTokens,
-			&row.WeightedOutputTokens,
-			&row.PeakInputTokens,
-			&row.PeakCacheReadTokens,
-			&row.PeakOutputTokens,
-			&row.DiscountedWeightedInputTokens,
-			&row.DiscountedWeightedCacheReadTokens,
-			&row.DiscountedWeightedOutputTokens,
-			&row.DiscountedOffpeakInputTokens,
-			&row.DiscountedOffpeakCacheReadTokens,
-			&row.DiscountedOffpeakOutputTokens,
 			&row.Requests,
 		); err != nil {
 			return nil, err
@@ -828,10 +797,9 @@ func (r *usageLogRepository) GetPeakWeightedTokenStats(ctx context.Context, star
 	return results, nil
 }
 
-// GetPeakWeightedModelBreakdown 统计每用户 × 上游模型 × 高峰/非高峰的原始 token 明细，
-// 高峰窗口判定口径与 GetPeakWeightedTokenStats 一致；模型取上游模型（upstream_model
-// 为空回落 model，统一小写，避免同一模型因大小写差异拆成多列），供积分报告的
-// 模型分组明细表使用。
+// GetPeakWeightedModelBreakdown 统计每用户 × 上游模型 × 高峰/非高峰 × 活动期的原始 token 明细，
+// 高峰窗口按官方固定口径（周一至周五 14:00-18:00 UTC+8）判定；模型取上游模型（upstream_model
+// 为空回落 model，统一小写），供前端按模型抵扣系数、非高峰 50% 及限时活动折算计算积分。
 func (r *usageLogRepository) GetPeakWeightedModelBreakdown(ctx context.Context, startTime, endTime time.Time, dim usagestats.UserBreakdownDimension) (results []usagestats.PeakWeightedModelDetail, err error) {
 	query := `
 		WITH scoped AS (
@@ -841,16 +809,12 @@ func (r *usageLogRepository) GetPeakWeightedModelBreakdown(ctx context.Context, 
 				ul.input_tokens,
 				ul.cache_read_tokens,
 				ul.output_tokens,
-				CASE
-					WHEN g.peak_rate_enabled AND g.subscription_type = 'subscription' AND g.peak_start <> '' AND g.peak_end <> ''
-						AND EXTRACT(ISODOW FROM ul.created_at AT TIME ZONE $3) < 6
-						AND to_char(ul.created_at AT TIME ZONE $3, 'HH24:MI') >= lpad(g.peak_start, 5, '0')
-						AND to_char(ul.created_at AT TIME ZONE $3, 'HH24:MI') < lpad(g.peak_end, 5, '0')
-					THEN true ELSE false END AS in_peak
+				CASE WHEN ` + officialPeakCondition + ` THEN true ELSE false END AS in_peak,
+				CASE WHEN ` + flashPromoCondition + ` THEN true ELSE false END AS in_promo
 			FROM usage_logs ul
-			LEFT JOIN groups g ON g.id = NULLIF(ul.group_id, 0)
-			WHERE ul.created_at >= $1 AND ul.created_at < $2`
-	args := []any{startTime, endTime, timezone.Name()}
+			WHERE ul.created_at >= $1 AND ul.created_at < $2
+				AND ` + peakWeightedAllowedModelClause
+	args := []any{startTime, endTime}
 	query, args = appendPeakWeightedDimFilters(query, args, dim)
 
 	query += `
@@ -859,11 +823,12 @@ func (r *usageLogRepository) GetPeakWeightedModelBreakdown(ctx context.Context, 
 			s.user_id,
 			s.model,
 			s.in_peak,
+			s.in_promo,
 			COALESCE(SUM(s.cache_read_tokens), 0) AS cache_read_tokens,
 			COALESCE(SUM(s.input_tokens), 0) AS input_tokens,
 			COALESCE(SUM(s.output_tokens), 0) AS output_tokens
 		FROM scoped s
-		GROUP BY s.user_id, s.model, s.in_peak
+		GROUP BY s.user_id, s.model, s.in_peak, s.in_promo
 		ORDER BY s.user_id, SUM(s.input_tokens + s.cache_read_tokens + s.output_tokens) DESC`
 
 	rows, err := r.sql.QueryContext(ctx, query, args...)
@@ -884,6 +849,7 @@ func (r *usageLogRepository) GetPeakWeightedModelBreakdown(ctx context.Context, 
 			&row.UserID,
 			&row.Model,
 			&row.InPeak,
+			&row.InPromo,
 			&row.CacheReadTokens,
 			&row.InputTokens,
 			&row.OutputTokens,

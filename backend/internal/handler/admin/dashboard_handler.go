@@ -585,11 +585,9 @@ func (h *DashboardHandler) GetUserSpendingRanking(c *gin.Context) {
 	response.Success(c, payload)
 }
 
-// GetPeakWeightedTokenStats handles per-user token stats with peak-hour weighting.
+// GetPeakWeightedTokenStats handles per-user token stats with official peak/off-peak classification.
 // GET /api/v1/admin/dashboard/peak-weighted-tokens
-// 高峰时段与倍率取各订阅分组的实际配置（subscription_type/peak_rate_enabled/
-// peak_start/peak_end/peak_rate_multiplier），落在所属分组高峰窗口内的 token
-// 按分组倍率加权，用于峰值资源占用分析。
+// 高峰时段按官方固定口径（周一至周五 14:00-18:00 UTC+8）判定，高峰 100%、非高峰 50%，不依赖分组高峰配置。
 // Query params: start_date, end_date 及与 user-breakdown 相同的筛选参数。
 func (h *DashboardHandler) GetPeakWeightedTokenStats(c *gin.Context) {
 	startTime, endTime := parseTimeRange(c)
