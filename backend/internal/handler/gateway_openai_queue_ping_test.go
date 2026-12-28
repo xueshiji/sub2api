@@ -120,7 +120,7 @@ func TestConcurrencyWaitPingFormat(t *testing.T) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest(http.MethodPost, path, nil)
 		started := false
-		_, err := helper.waitForSlotWithPingTimeout(c, slotType, 1, 1, 50*time.Millisecond, true, &started, false)
+		_, err := helper.waitForSlotWithPingTimeout(c, slotType, 1, 1, 10, 10, 50*time.Millisecond, true, &started, false)
 		var concErr *ConcurrencyError
 		require.ErrorAs(t, err, &concErr)
 		require.True(t, concErr.IsTimeout)
@@ -274,7 +274,7 @@ func TestGatewayOpenAIWaitPing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &GatewayHandler{
 				gatewayService:     gatewayService,
-				concurrencyHelper:  NewConcurrencyHelper(service.NewConcurrencyService(&helperConcurrencyCacheStub{waitAllowed: true}), SSEPingFormatClaude, 5*time.Millisecond),
+				concurrencyHelper:  NewConcurrencyHelper(service.NewConcurrencyService(&helperConcurrencyCacheStub{}), SSEPingFormatClaude, 5*time.Millisecond),
 				maxAccountSwitches: 1,
 				cfg:                cfg,
 			}
@@ -355,7 +355,7 @@ func TestGatewayMessagesErrorAfterQueuePing(t *testing.T) {
 				),
 				billingCacheService: billing,
 				concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(&pingedUserSlotCache{
-					helperConcurrencyCacheStub: helperConcurrencyCacheStub{waitAllowed: true}, rec: rec,
+					rec: rec,
 				}), SSEPingFormatClaude, 5*time.Millisecond),
 				maxAccountSwitches: 1,
 				cfg:                cfg,

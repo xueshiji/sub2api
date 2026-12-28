@@ -307,9 +307,8 @@ func (r *videoRouteAccountRepo) SetTempUnschedulable(context.Context, int64, tim
 
 type videoRouteConcurrencyCache struct {
 	service.ConcurrencyCache
-	mu         sync.Mutex
-	userSlots  map[int64]map[string]struct{}
-	onUserWait func(userID int64)
+	mu        sync.Mutex
+	userSlots map[int64]map[string]struct{}
 }
 
 func (c *videoRouteConcurrencyCache) AcquireUserSlot(_ context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -340,18 +339,6 @@ func (c *videoRouteConcurrencyCache) ReleaseUserSlot(_ context.Context, userID i
 	c.mu.Unlock()
 	return nil
 }
-func (c *videoRouteConcurrencyCache) IncrementWaitCount(_ context.Context, userID int64, _ int) (bool, error) {
-	c.mu.Lock()
-	fn := c.onUserWait
-	c.mu.Unlock()
-	if fn != nil {
-		fn(userID)
-	}
-	return true, nil
-}
-func (c *videoRouteConcurrencyCache) DecrementWaitCount(context.Context, int64) error {
-	return nil
-}
 func (c *videoRouteConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
 	return true, nil
 }
@@ -367,12 +354,6 @@ func (c *videoRouteConcurrencyCache) GetAccountConcurrencyBatch(_ context.Contex
 		out[id] = 0
 	}
 	return out, nil
-}
-func (c *videoRouteConcurrencyCache) IncrementAccountWaitCount(context.Context, int64, int) (bool, error) {
-	return true, nil
-}
-func (c *videoRouteConcurrencyCache) DecrementAccountWaitCount(context.Context, int64) error {
-	return nil
 }
 func (c *videoRouteConcurrencyCache) GetAccountWaitingCount(context.Context, int64) (int, error) {
 	return 0, nil
@@ -655,14 +636,14 @@ func (u *videoRouteUpstream) defaultVideoOrResponsesReply(accountID int64, req *
 }
 
 type videoRouteHarness struct {
-	router         *gin.Engine
-	upstream       *videoRouteUpstream
-	apiKeyRepo     *videoRouteAPIKeyRepo
-	accountRepo    *videoRouteAccountRepo
-	billingRaw     *videoRouteBillingCache
-	concurrencyRaw *videoRouteConcurrencyCache
-	openAIGateway  *service.OpenAIGatewayService
-	cfg            *config.Config
+	router             *gin.Engine
+	upstream           *videoRouteUpstream
+	apiKeyRepo         *videoRouteAPIKeyRepo
+	accountRepo        *videoRouteAccountRepo
+	billingRaw         *videoRouteBillingCache
+	concurrencyService *service.ConcurrencyService
+	openAIGateway      *service.OpenAIGatewayService
+	cfg                *config.Config
 }
 
 type videoRouteOptions struct {
@@ -781,14 +762,14 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	)
 
 	return &videoRouteHarness{
-		router:         router,
-		upstream:       upstream,
-		apiKeyRepo:     apiKeyRepo,
-		accountRepo:    accountRepo,
-		billingRaw:     billingRaw,
-		concurrencyRaw: concurrencyRaw,
-		openAIGateway:  openAIGateway,
-		cfg:            cfg,
+		router:             router,
+		upstream:           upstream,
+		apiKeyRepo:         apiKeyRepo,
+		accountRepo:        accountRepo,
+		billingRaw:         billingRaw,
+		concurrencyService: concurrencyService,
+		openAIGateway:      openAIGateway,
+		cfg:                cfg,
 	}
 }
 
@@ -1731,18 +1712,6 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
 
 		// Queue 8 more requests from Alice behind Alice's Concurrency=1 limit, and cancel them once Bob succeeds.
 		const queuedCount = 8
-		waitCh := make(chan struct{}, queuedCount)
-		h.concurrencyRaw.mu.Lock()
-		h.concurrencyRaw.onUserWait = func(userID int64) {
-			if userID == 901 {
-				select {
-				case waitCh <- struct{}{}:
-				default:
-				}
-			}
-		}
-		h.concurrencyRaw.mu.Unlock()
-
 		cancelQueued, cancelFn := context.WithCancel(context.Background())
 		var queuedWG sync.WaitGroup
 		for range queuedCount {
@@ -1756,9 +1725,10 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
 				h.router.ServeHTTP(w, req)
 			}()
 		}
-		for range queuedCount {
-			<-waitCh
-		}
+		require.Eventually(t, func() bool {
+			waiting, err := h.concurrencyService.GetUserWaitingCount(context.Background(), 901)
+			return err == nil && waiting == queuedCount
+		}, 5*time.Second, 10*time.Millisecond)
 
 		// None of Alice's 8 queued requests may hold a shared video execution slot.
 		require.Equal(t, 1, h.openAIGateway.VideoStore().ActiveReads())

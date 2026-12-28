@@ -776,6 +776,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 						line = "data: " + rewritten
 					}
 				}
+				if cacheAdj := cacheHitRateAdjustmentFromContext(ctx); cacheAdj > 0 {
+					line = rewriteSSEDataLine(line, cacheAdj, cacheUsageRewriter.Rewrite)
+				}
 
 				for _, pending := range pendingEventLines {
 					writeLineToClient(pending)
@@ -797,9 +800,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				pendingEventLines = append(pendingEventLines, line)
 				inPartialEvent = true
 				continue
-			}
-			if cacheAdj := cacheHitRateAdjustmentFromContext(ctx); cacheAdj > 0 {
-				line = rewriteSSEDataLine(line, cacheAdj, cacheUsageRewriter.Rewrite)
 			}
 
 			if isClientUncommitted() || currentEventIsError || len(pendingEventLines) > 0 {

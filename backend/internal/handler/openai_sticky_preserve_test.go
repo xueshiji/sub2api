@@ -92,7 +92,7 @@ func (c *stickyPreserveConcurrencyCache) AcquireAccountSlot(context.Context, int
 func (c *stickyPreserveConcurrencyCache) GetAccountsLoadBatch(_ context.Context, accounts []service.AccountWithConcurrency) (map[int64]*service.AccountLoadInfo, error) {
 	out := make(map[int64]*service.AccountLoadInfo, len(accounts))
 	for _, acc := range accounts {
-		out[acc.ID] = &service.AccountLoadInfo{AccountID: acc.ID, LoadRate: 100}
+		out[acc.ID] = &service.AccountLoadInfo{AccountID: acc.ID, CurrentConcurrency: acc.MaxConcurrency, LoadRate: 100}
 	}
 	return out, nil
 }
