@@ -19,7 +19,7 @@ interface CreditCoeffs {
 
 // 官方模型积分抵扣系数（基础积分 = (input*Input系数 + cache_read*Cached系数 + output*Output系数) / 10000）；
 // 高峰时段（周一至周五 14:00-18:00 UTC+8）按 100% 抵扣，非高峰时段（含周末全天）按 50% 抵扣；
-// GLM-5.3-Flash 于 2026-11-24 至 2026-12-24（UTC+8）命中限时活动（in_promo）再按 50% 结算；
+// GLM-5.3-Flash 自 2026-11-24（UTC+8）起永久命中 5 折优惠（in_promo），再按 50% 结算；
 // 仅统计表内模型，须与后端 peakWeightedAllowedModelClause 一致。
 const MODEL_CREDIT_COEFFS: ReadonlyArray<{ model: string; label: string; coeffs: CreditCoeffs }> = [
   { model: 'glm-5.4', label: 'GLM-5.4', coeffs: { input: 4.6, cacheRead: 1.1, output: 16 } },
@@ -273,7 +273,7 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
       <span class="badge"><span class="dot"></span> 统计周期：<span id="reportRange">—</span></span>
       <span class="badge">时区：<span id="reportTz">—</span></span>
       <span class="badge">抵扣系数（每万 tokens，输入/缓存/输出）：${pricingBadgeText}</span>
-      <span class="badge">高峰（周一至周五 14:00–18:00 UTC+8）100% · 非高峰 50% · GLM-5.3-Flash 11/24–12/24 限时 5 折</span>
+      <span class="badge">高峰（周一至周五 14:00–18:00 UTC+8）100% · 非高峰 50% · GLM-5.3-Flash 11/24 起永久 5 折</span>
       <span class="badge">周积分额度：${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} /席位</span>
     </div>
   </div>
@@ -324,7 +324,7 @@ export function buildPeakWeightedReportHtml(items: PeakWeightedTokenItem[], deta
   </div>
   <div class="section">
     <h2 class="section-title"><span class="bar"></span>完整数据明细</h2>
-    <p class="section-desc">高峰时段固定为周一至周五 14:00–18:00（UTC+8），按基础积分 100% 抵扣；其余时间（含周末全天）为非高峰时段，按基础积分 50% 抵扣。GLM-5.3-Flash 于 2026-11-24 至 2026-12-24（UTC+8）限时按原抵扣系数的 50% 结算（与非高峰 50% 叠加）。模型列取上游模型（模型映射后的最终上游请求模型），token 为原始量。周额度消耗 = 消耗积分 ÷ ${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} × 100%，基础积分 = （输入 × Input 系数 + 缓存命中 × Cached Input 系数 + 输出 × Output 系数）÷ 10,000（原系数：${pricingBadgeText}），仅统计上述模型。表中 token 各列单位均为 M（百万 tokens），平均 Token 为单次请求的原始 token 数。</p>
+    <p class="section-desc">高峰时段固定为周一至周五 14:00–18:00（UTC+8），按基础积分 100% 抵扣；其余时间（含周末全天）为非高峰时段，按基础积分 50% 抵扣。GLM-5.3-Flash 自 2026-11-24（UTC+8）起永久按原抵扣系数的 50% 结算（与非高峰 50% 叠加）。模型列取上游模型（模型映射后的最终上游请求模型），token 为原始量。周额度消耗 = 消耗积分 ÷ ${WEEKLY_CREDIT_QUOTA.toLocaleString('en-US')} × 100%，基础积分 = （输入 × Input 系数 + 缓存命中 × Cached Input 系数 + 输出 × Output 系数）÷ 10,000（原系数：${pricingBadgeText}），仅统计上述模型。表中 token 各列单位均为 M（百万 tokens），平均 Token 为单次请求的原始 token 数。</p>
     <div class="table-card">
       <div class="table-toolbar">
         <div class="search-box">

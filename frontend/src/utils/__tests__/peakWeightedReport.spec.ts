@@ -82,7 +82,7 @@ describe('buildPeakWeightedReportHtml', () => {
     expect(html).toContain('var WEEKLY_QUOTA = 155000')
     expect(html).toContain('GLM-5.4 4.6/1.1/16 · GLM-5.3 6.9/1.7/24 · GLM-5.3-Flash 2.3/0.56/8')
     expect(html).toContain('非高峰 50%')
-    expect(html).toContain('GLM-5.3-Flash 11/24–12/24 限时 5 折')
+    expect(html).toContain('GLM-5.3-Flash 11/24 起永久 5 折')
     expect(html).toContain("var sortKey = 'quota_pct'")
     expect(html).toContain('Top 15 用户 · 消耗积分')
     expect(html).toContain('高峰 vs 非高峰 积分对比')

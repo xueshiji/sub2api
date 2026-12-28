@@ -725,8 +725,8 @@ const peakWeightedAllowedModelClause = "LOWER(COALESCE(NULLIF(TRIM(ul.upstream_m
 // 不耦合分组自定义高峰配置；非高峰时段（含周末全天）按基础积分的 50% 抵扣。
 const officialPeakCondition = "EXTRACT(ISODOW FROM ul.created_at AT TIME ZONE 'Asia/Shanghai') < 6 AND to_char(ul.created_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') >= '14:00' AND to_char(ul.created_at AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') < '18:00'"
 
-// flashPromoCondition 判定 GLM-5.3-Flash 限时 5 折活动窗口：2026-11-24 至 2026-12-24（UTC+8，含 12/24 全天）。
-const flashPromoCondition = "LOWER(COALESCE(NULLIF(TRIM(ul.upstream_model), ''), ul.model)) = 'glm-5.3-flash' AND ul.created_at >= TIMESTAMPTZ '2026-11-24 00:00:00+08:00' AND ul.created_at < TIMESTAMPTZ '2026-12-25 00:00:00+08:00'"
+// flashPromoCondition 判定 GLM-5.3-Flash 5 折优惠：自 2026-11-24（UTC+8）起永久生效。
+const flashPromoCondition = "LOWER(COALESCE(NULLIF(TRIM(ul.upstream_model), ''), ul.model)) = 'glm-5.3-flash' AND ul.created_at >= TIMESTAMPTZ '2026-11-24 00:00:00+08:00'"
 
 // GetPeakWeightedTokenStats 统计时间范围内每用户的 token 用量（仅统计白名单上游模型）。
 // 高峰时段按官方固定规则（周一至周五 14:00-18:00 UTC+8）判定，高峰按 100%、非高峰（含周末全天）按 50% 折算。

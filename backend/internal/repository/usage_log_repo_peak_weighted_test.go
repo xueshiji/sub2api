@@ -87,13 +87,13 @@ func TestGetPeakWeightedModelBreakdown(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestGetPeakWeightedModelBreakdownIncludesFlashPromoWindow(t *testing.T) {
+func TestGetPeakWeightedModelBreakdownFlashPromoHasNoEndDate(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
 	start := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	end := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2027, 1, 26, 0, 0, 0, 0, time.UTC)
 
-	wantPromo := "ul.created_at >= TIMESTAMPTZ '2026-11-24 00:00:00+08:00' AND ul.created_at < TIMESTAMPTZ '2026-12-25 00:00:00+08:00'"
+	wantPromo := "= 'glm-5.3-flash' AND ul.created_at >= TIMESTAMPTZ '2026-11-24 00:00:00+08:00'"
 
 	mock.ExpectQuery(regexp.QuoteMeta(wantPromo)).
 		WithArgs(start, end).
@@ -107,6 +107,7 @@ func TestGetPeakWeightedModelBreakdownIncludesFlashPromoWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, details)
 	require.NoError(t, mock.ExpectationsWereMet())
+	require.NotContains(t, flashPromoCondition, "2026-12-25")
 }
 
 func TestGetPeakWeightedTokenStatsUsesOfficialPeakWindowWithoutGroupJoin(t *testing.T) {

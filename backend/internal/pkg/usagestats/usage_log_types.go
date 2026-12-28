@@ -192,13 +192,13 @@ type PeakWeightedTokenItem struct {
 	Requests        int64   `json:"requests"`
 }
 
-// PeakWeightedModelDetail 是自定义积分统计的单用户 × 上游模型 × 高峰/非高峰 × 活动期明细行：
-// 返回原始 token 与时段/活动标记，供前端按官方分模型抵扣系数、非高峰 50% 及限时活动折算计算积分。
+// PeakWeightedModelDetail 是自定义积分统计的单用户 × 上游模型 × 高峰/非高峰 × 优惠标记明细行：
+// 返回原始 token 与时段/优惠标记，供前端按官方分模型抵扣系数、非高峰 50% 及 Flash 永久 5 折折算计算积分。
 type PeakWeightedModelDetail struct {
 	UserID          int64  `json:"user_id"`
 	Model           string `json:"model"` // 上游模型（upstream_model 为空回落 model）
 	InPeak          bool   `json:"in_peak"`
-	InPromo         bool   `json:"in_promo"` // 命中官方限时 5 折活动（GLM-5.3-Flash 2026-11-24 至 2026-12-24 UTC+8）
+	InPromo         bool   `json:"in_promo"` // 命中 GLM-5.3-Flash 5 折优惠（2026-11-24 起永久生效，UTC+8）
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	InputTokens     int64  `json:"input_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
