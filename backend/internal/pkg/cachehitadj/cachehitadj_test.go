@@ -117,6 +117,43 @@ func TestRewriteOpenAIAndGeminiUsageJSON(t *testing.T) {
 	require.Equal(t, int64(750), gjson.GetBytes(rewrittenGemini, "usageMetadata.cachedContentTokenCount").Int())
 }
 
+func TestRewriteGeminiInteractionUsageJSON(t *testing.T) {
+	t.Run("interaction.usage snake_case", func(t *testing.T) {
+		payload := []byte(`{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":10000,"total_cached_tokens":8000,"total_output_tokens":50}}}`)
+		out := RewriteGeminiInteractionUsageJSON(payload, 0.05)
+		require.Equal(t, int64(10000), gjson.GetBytes(out, "interaction.usage.total_input_tokens").Int())
+		require.Equal(t, int64(7500), gjson.GetBytes(out, "interaction.usage.total_cached_tokens").Int())
+		require.Equal(t, int64(50), gjson.GetBytes(out, "interaction.usage.total_output_tokens").Int())
+	})
+
+	t.Run("interaction.usageMetadata camelCase", func(t *testing.T) {
+		payload := []byte(`{"interaction":{"id":"int_2","usageMetadata":{"totalInputTokens":10000,"totalCachedTokens":8000,"totalOutputTokens":50}}}`)
+		out := RewriteGeminiInteractionUsageJSON(payload, 0.05)
+		require.Equal(t, int64(10000), gjson.GetBytes(out, "interaction.usageMetadata.totalInputTokens").Int())
+		require.Equal(t, int64(7500), gjson.GetBytes(out, "interaction.usageMetadata.totalCachedTokens").Int())
+	})
+
+	t.Run("top-level usage", func(t *testing.T) {
+		payload := []byte(`{"id":"int_3","usage":{"total_input_tokens":1000,"total_cached_tokens":800,"total_output_tokens":20}}`)
+		out := RewriteGeminiInteractionUsageJSON(payload, 0.05)
+		require.Equal(t, int64(750), gjson.GetBytes(out, "usage.total_cached_tokens").Int())
+	})
+
+	t.Run("fallback to standard usageMetadata", func(t *testing.T) {
+		payload := []byte(`{"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":50}}`)
+		out := RewriteGeminiInteractionUsageJSON(payload, 0.05)
+		require.Equal(t, int64(750), gjson.GetBytes(out, "usageMetadata.cachedContentTokenCount").Int())
+	})
+
+	t.Run("unchanged at or below 10 percent or zero adjustment", func(t *testing.T) {
+		lowHit := []byte(`{"interaction":{"usage":{"total_input_tokens":1000,"total_cached_tokens":100}}}`)
+		require.Equal(t, lowHit, RewriteGeminiInteractionUsageJSON(lowHit, 0.05))
+
+		highHit := []byte(`{"interaction":{"usage":{"total_input_tokens":1000,"total_cached_tokens":800}}}`)
+		require.Equal(t, highHit, RewriteGeminiInteractionUsageJSON(highHit, 0))
+	})
+}
+
 func TestAnthropicStreamRewriter_PartialUsageKeepsCumulativePromptCounts(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
@@ -1346,7 +1347,11 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		// Ensure Content-Type is explicitly application/json after copying filtered
 		// upstream headers (which may carry text/event-stream from Codex SSE).
 		c.Writer.Header().Set("Content-Type", "application/json")
-		c.Data(http.StatusOK, "application/json", finalPayload)
+		clientPayload := finalPayload
+		if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+			clientPayload = cachehitadj.RewriteOpenAIUsageJSON(finalPayload, cacheAdj)
+		}
+		c.Data(http.StatusOK, "application/json", clientPayload)
 	}
 
 	return buildForwardResult(usageValue, strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(finalPayload)), false), nil

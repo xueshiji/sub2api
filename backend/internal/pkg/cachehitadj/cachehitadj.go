@@ -533,3 +533,74 @@ func RewriteGeminiUsageJSON(body []byte, adjustment float64) []byte {
 	}
 	return body
 }
+
+// RewriteGeminiInteractionUsageJSON rewrites cached token counts inside Gemini
+// Interactions API payloads (interaction.usage / interaction.usage_metadata /
+// interaction.usageMetadata / usage / usage_metadata) while keeping total input
+// tokens invariant, and falls back to RewriteGeminiUsageJSON for standard
+// generateContent usageMetadata payloads.
+func RewriteGeminiInteractionUsageJSON(body []byte, adjustment float64) []byte {
+	if NormalizeAdjustment(adjustment) <= 0 || len(body) == 0 || !bytes.Contains(body, []byte("usage")) || !gjson.ValidBytes(body) {
+		return body
+	}
+	usagePath := ""
+	var usageNode gjson.Result
+	for _, path := range []string{
+		"interaction.usage",
+		"interaction.usage_metadata",
+		"interaction.usageMetadata",
+		"usage",
+		"usage_metadata",
+	} {
+		candidate := gjson.GetBytes(body, path)
+		if candidate.IsObject() {
+			usagePath = path
+			usageNode = candidate
+			break
+		}
+	}
+	if !usageNode.IsObject() {
+		return RewriteGeminiUsageJSON(body, adjustment)
+	}
+
+	firstField := func(keys ...string) gjson.Result {
+		for _, k := range keys {
+			if v := usageNode.Get(k); v.Exists() && v.Type != gjson.Null {
+				return v
+			}
+		}
+		return gjson.Result{}
+	}
+
+	inputNode := firstField("total_input_tokens", "totalInputTokens")
+	cachedNode := firstField("total_cached_tokens", "totalCachedTokens")
+	outputNode := firstField("total_output_tokens", "totalOutputTokens")
+	thoughtNode := firstField("total_thought_tokens", "totalThoughtTokens")
+	hasImageModality := usageNode.Get("output_tokens_by_modality").Exists() || usageNode.Get("outputTokensByModality").Exists()
+
+	if !inputNode.Exists() && !cachedNode.Exists() && !outputNode.Exists() &&
+		!thoughtNode.Exists() && !hasImageModality {
+		return RewriteGeminiUsageJSON(body, adjustment)
+	}
+	if !cachedNode.Exists() {
+		return body
+	}
+
+	totalInput := max(int(inputNode.Int()), 0)
+	cached := max(int(cachedNode.Int()), 0)
+	uncached := max(totalInput-cached, 0)
+	res := Adjust(uncached, cached, 0, adjustment)
+	if !res.Applied {
+		return body
+	}
+
+	out := body
+	for _, key := range []string{"total_cached_tokens", "totalCachedTokens"} {
+		if v := usageNode.Get(key); v.Exists() && v.Type != gjson.Null {
+			if updated, err := sjson.SetBytes(out, usagePath+"."+key, res.CacheReadTokens); err == nil {
+				out = updated
+			}
+		}
+	}
+	return out
+}

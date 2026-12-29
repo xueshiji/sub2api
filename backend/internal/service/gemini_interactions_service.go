@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -425,7 +426,11 @@ func (s *GeminiMessagesCompatService) handleInteractionsNonStreamingResponse(
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	c.Data(resp.StatusCode, contentType, respBody)
+	clientBody := respBody
+	if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+		clientBody = cachehitadj.RewriteGeminiInteractionUsageJSON(respBody, cacheAdj)
+	}
+	c.Data(resp.StatusCode, contentType, clientBody)
 
 	if u := extractGeminiInteractionUsage(respBody); u != nil {
 		return u, respBody, failed, nil
@@ -471,6 +476,7 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 	}
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	cacheAdj := cacheHitRateAdjustmentFromGin(c)
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnect := false
@@ -536,7 +542,8 @@ func (s *GeminiMessagesCompatService) handleInteractionsStreamingResponse(
 					}
 				}
 			}
-			_, _ = io.WriteString(c.Writer, line)
+			outLine := rewriteSSEDataLine(line, cacheAdj, cachehitadj.RewriteGeminiInteractionUsageJSON)
+			_, _ = io.WriteString(c.Writer, outLine)
 			flusher.Flush()
 		}
 

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachehitadj"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
@@ -823,7 +824,11 @@ func (s *OpenAIGatewayService) forwardOpenAIAPIKeyVideoRead(
 	if c != nil && c.Writer != nil && !c.Writer.Written() {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		c.Writer.Header().Set("Content-Type", "application/json")
-		c.Data(http.StatusOK, "application/json", finalPayload)
+		clientPayload := finalPayload
+		if cacheAdj := cacheHitRateAdjustmentFromGin(c); cacheAdj > 0 {
+			clientPayload = cachehitadj.RewriteOpenAIUsageJSON(finalPayload, cacheAdj)
+		}
+		c.Data(http.StatusOK, "application/json", clientPayload)
 	}
 	return buildForwardResult(usageValue, strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(finalPayload)), false), nil
 }

@@ -314,9 +314,15 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		adjustment,
 	)
 	tokens := rawTokens
+	billingResult := result
 	if adj.Applied {
 		tokens.InputTokens = adj.InputTokens
 		tokens.CacheReadTokens = adj.CacheReadTokens
+		if len(result.TurnUsages) > 0 {
+			cloned := *result
+			cloned.TurnUsages = adjustOpenAITurnUsagesForBilling(result.TurnUsages, adj.Reduction)
+			billingResult = &cloned
+		}
 	}
 
 	// Get rate multiplier
@@ -379,7 +385,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	modelLongContextExempt := openAISubscriptionLongContextExempt(billingAccount, result)
 	cost, err = s.calculateOpenAIRecordUsageCost(
 		ctx,
-		result,
+		billingResult,
 		apiKey,
 		billingModels,
 		multiplier,
@@ -429,7 +435,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			// 分模型高峰倍率随计费模型变化，重定价时按 responseModel 重算 peak 因子。
 			responseMultiplier := baseMultiplier * groupPeakFactor(apiKey, responseModel, pricingAt)
 			responseCost, responseErr := s.calculateOpenAIRecordUsageCost(
-				ctx, result, apiKey, responseModels, responseMultiplier, imageMultiplier,
+				ctx, billingResult, apiKey, responseModels, responseMultiplier, imageMultiplier,
 				videoMultiplier, baseMultiplier, tokens, serviceTier, longContextBillingGate, modelLongContextExempt, pricingAt,
 			)
 			// 基线定价源以 baselineBillingModel 为准：它正是 calculateOpenAIRecordUsageCost
@@ -440,6 +446,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 				logResponseModelBillingApplied("service.openai_gateway", account, result.RequestID,
 					baselineBillingModel, responseModel, cost, responseCost)
 				billingModels = responseModels
+				multiplier = responseMultiplier
 				cost = responseCost
 			}
 		}
@@ -451,7 +458,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if resultBillsOpenAIFastAtStandard(apiKey, billingAccount, result, serviceTier) {
 		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(
 			withCapOpenAIFastTurnTierToStandard(ctx),
-			result,
+			billingResult,
 			apiKey,
 			billingModels,
 			multiplier,
@@ -476,14 +483,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 
 	rawTotalCost := cost.TotalCost
 	if adj.Applied {
-		// 使用修正前的原始 token 计算真实总成本（含 response_model 倍率），用于账号配额与成本统计。
-		rawMultiplier := baseMultiplier * groupPeakFactor(apiKey, firstUsageBillingModel(billingModels), pricingAt)
+		// 使用修正前的原始 token 与未修正 TurnUsages 计算真实总成本（含 response_model 倍率），用于账号配额与成本统计。
 		if rawCost, rawErr := s.calculateOpenAIRecordUsageCost(
 			ctx,
 			result,
 			apiKey,
 			billingModels,
-			rawMultiplier,
+			multiplier,
 			imageMultiplier,
 			videoMultiplier,
 			baseMultiplier,
@@ -1014,6 +1020,71 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 		}
 	}
 	return &combined, nil
+}
+
+// adjustOpenAITurnUsagesForBilling 将缓存命中率修正的 reduction 按各 turn 的
+// CacheReadInputTokens 比例分配到拷贝后的 TurnUsages 中，保持总 prompt（InputTokens）不变
+// 且各 turn 扣减总和精确等于 reduction，确保多轮桥接计费与 usage_logs、客户端响应一致。
+func adjustOpenAITurnUsagesForBilling(turns []OpenAIUsage, reduction int) []OpenAIUsage {
+	if len(turns) == 0 || reduction <= 0 {
+		return turns
+	}
+	var totalCacheRead int64
+	for _, t := range turns {
+		if t.CacheReadInputTokens > 0 {
+			totalCacheRead += int64(t.CacheReadInputTokens)
+		}
+	}
+	if totalCacheRead <= 0 {
+		return turns
+	}
+	target := int64(reduction)
+	if target > totalCacheRead {
+		target = totalCacheRead
+	}
+	cloned := append([]OpenAIUsage(nil), turns...)
+	takes := make([]int64, len(cloned))
+	rems := make([]int64, len(cloned))
+	var assigned int64
+	for i, t := range cloned {
+		if t.CacheReadInputTokens <= 0 {
+			continue
+		}
+		cr := int64(t.CacheReadInputTokens)
+		num := target * cr
+		take := num / totalCacheRead
+		if take > cr {
+			take = cr
+		}
+		takes[i] = take
+		rems[i] = num % totalCacheRead
+		assigned += take
+	}
+	for assigned < target {
+		bestIdx := -1
+		var bestRem int64 = -1
+		for i, t := range cloned {
+			if int64(t.CacheReadInputTokens)-takes[i] <= 0 {
+				continue
+			}
+			if rems[i] > bestRem {
+				bestRem = rems[i]
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		takes[bestIdx]++
+		rems[bestIdx] = -1
+		assigned++
+	}
+	for i := range cloned {
+		if takes[i] > 0 {
+			cloned[i].CacheReadInputTokens -= int(takes[i])
+		}
+	}
+	return cloned
 }
 
 type capOpenAIFastTurnTierCtxKey struct{}

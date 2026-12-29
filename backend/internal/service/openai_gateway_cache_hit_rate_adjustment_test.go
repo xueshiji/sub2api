@@ -166,3 +166,84 @@ func TestForwardEmbeddings_CacheHitRateAdjustmentFollowsEmbeddingsBillingParser(
 		})
 	}
 }
+
+func TestOpenAICacheHitRateAdjustment_MultiTurnUsagesMatchBilledAndRealCost(t *testing.T) {
+	const inputPrice, cacheReadPrice, outputPrice = 2.0e-6, 0.5e-6, 8.0e-6
+	pricing := &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+		"gpt-5.1": {
+			Mode:                    "chat",
+			InputCostPerToken:       inputPrice,
+			OutputCostPerToken:      outputPrice,
+			CacheReadInputTokenCost: cacheReadPrice,
+		},
+	}}
+
+	groupID := int64(41)
+	group := &Group{ID: groupID, Platform: PlatformOpenAI, RateMultiplier: 1.5, CacheHitRateAdjustment: openAICacheHitRateAdjustment}
+	origTurns := []OpenAIUsage{
+		{InputTokens: 1000, OutputTokens: 40, CacheReadInputTokens: 800},
+		{InputTokens: 1000, OutputTokens: 60, CacheReadInputTokens: 200},
+	}
+	result := &OpenAIForwardResult{
+		RequestID:    "multi-turn-cache-adj",
+		Model:        "gpt-5.1",
+		BillingModel: "gpt-5.1",
+		Usage:        OpenAIUsage{InputTokens: 2000, OutputTokens: 100, CacheReadInputTokens: 1000},
+		TurnUsages:   append([]OpenAIUsage(nil), origTurns...),
+		Duration:     time.Second,
+	}
+
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	billing := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{}, nil)
+	billing.billingService = NewBillingService(&config.Config{}, pricing)
+	billing.resolver = NewModelPricingResolver(nil, billing.billingService)
+
+	err := billing.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result:  result,
+		APIKey:  &APIKey{ID: 1, GroupID: &groupID, Group: group},
+		User:    &User{ID: 2},
+		Account: &Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+
+	// 总输入 2000、缓存读取 1000（命中率 50% > 10%），修正 5% => reduction = 100
+	// 修正后未缓存 1100、缓存读取 900；原始未缓存 1000、缓存读取 1000
+	expectedAdjustedTotal := 1100*inputPrice + 900*cacheReadPrice + 100*outputPrice
+	expectedRawTotal := 1000*inputPrice + 1000*cacheReadPrice + 100*outputPrice
+
+	require.Equal(t, 1100, usageRepo.lastLog.InputTokens)
+	require.Equal(t, 900, usageRepo.lastLog.CacheReadTokens)
+	require.Equal(t, 100, usageRepo.lastLog.CacheReadTokensReduction)
+	require.InDelta(t, expectedAdjustedTotal, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, expectedAdjustedTotal*1.5, usageRepo.lastLog.ActualCost, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.TotalCostBeforeAdjustment)
+	require.InDelta(t, expectedRawTotal, *usageRepo.lastLog.TotalCostBeforeAdjustment, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
+	require.InDelta(t, expectedRawTotal, *usageRepo.lastLog.AccountStatsCost, 1e-12)
+	// 不得原地污染调用方传入的 result.TurnUsages 的 token 计数
+	require.Equal(t, 1000, result.TurnUsages[0].InputTokens)
+	require.Equal(t, 800, result.TurnUsages[0].CacheReadInputTokens)
+	require.Equal(t, 1000, result.TurnUsages[1].InputTokens)
+	require.Equal(t, 200, result.TurnUsages[1].CacheReadInputTokens)
+}
+
+func TestAdjustOpenAITurnUsagesForBilling_DistributesRemainderDeterministically(t *testing.T) {
+	turns := []OpenAIUsage{
+		{InputTokens: 200, CacheReadInputTokens: 100},
+		{InputTokens: 200, CacheReadInputTokens: 100},
+		{InputTokens: 200, CacheReadInputTokens: 100},
+	}
+	adjusted := adjustOpenAITurnUsagesForBilling(turns, 10)
+	require.Len(t, adjusted, 3)
+	totalReduction := 0
+	for i := range adjusted {
+		require.Equal(t, turns[i].InputTokens, adjusted[i].InputTokens)
+		require.GreaterOrEqual(t, adjusted[i].CacheReadInputTokens, 0)
+		totalReduction += turns[i].CacheReadInputTokens - adjusted[i].CacheReadInputTokens
+	}
+	require.Equal(t, 10, totalReduction)
+	// 原始切片未被修改
+	require.Equal(t, 100, turns[0].CacheReadInputTokens)
+}

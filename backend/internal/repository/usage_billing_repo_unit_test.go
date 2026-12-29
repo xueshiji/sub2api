@@ -522,3 +522,49 @@ func TestApplyUsageBillingEffects_TokenSubscriptionAccumulatesTokensAndUSD(t *te
 	require.NoError(t, tx.Commit())
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestApplyUsageBillingBatchSubscriptions_AccumulatesTokenAndUSDSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectBegin()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	tokenSubID := int64(5)
+	mixedSubID := int64(9)
+	usdSubID := int64(12)
+
+	// 按 subscription_id 升序加锁：5(token 累加) -> 9(token + usd 并行) -> 12(usd 累加)
+	mock.ExpectExec(incrementSubscriptionTokenSQL).
+		WithArgs(int64(750), tokenSubID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(incrementSubscriptionTokenSQL).
+		WithArgs(int64(200), mixedSubID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(incrementSubscriptionUSDSQL).
+		WithArgs(1.25, mixedSubID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(incrementSubscriptionUSDSQL).
+		WithArgs(3.5, usdSubID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	cmds := []*service.UsageBillingCommand{
+		{SubscriptionID: &usdSubID, SubscriptionCost: 2.0},
+		{SubscriptionID: &tokenSubID, IsSubscriptionToken: true, SubscriptionTokens: 300},
+		// applied=false 必须忽略
+		{SubscriptionID: &tokenSubID, IsSubscriptionToken: true, SubscriptionTokens: 999},
+		{SubscriptionID: &tokenSubID, IsSubscriptionToken: true, SubscriptionTokens: 450},
+		{SubscriptionID: &mixedSubID, IsSubscriptionToken: true, SubscriptionTokens: 200, SubscriptionCost: 1.25},
+		{SubscriptionID: &usdSubID, SubscriptionCost: 1.5},
+	}
+	applied := []bool{true, true, false, true, true, true}
+
+	err = applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, mock.ExpectationsWereMet())
+}

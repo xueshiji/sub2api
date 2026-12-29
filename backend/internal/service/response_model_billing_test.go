@@ -776,4 +776,125 @@ func TestGatewayServiceRecordUsage_ResponseModelRepricesPerModelPeak(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, usageRepo.lastLog)
 	require.InDelta(t, 0, usageRepo.lastLog.ActualCost, 1e-12, "response_model 重定价必须按响应模型的 0 倍分模型倍率计费")
+	require.InDelta(t, 0, usageRepo.lastLog.RateMultiplier, 1e-12, "usage_logs.rate_multiplier 必须同步为采纳的响应模型倍率")
+}
+
+func TestGatewayServiceRecordUsage_ResponseModelSyncsRateMultiplierAndTokenSubscription(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	subRepo := &openAIRecordUsageSubRepoStub{}
+	svc := newGatewayRecordUsageServiceForTest(usageRepo, userRepo, subRepo)
+	tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
+	cheaper, pricier, _, _ := orderedResponseBillingModels(t, svc.billingService, tokens, anthropicCheapFixtureModel, anthropicPriceyFixtureModel)
+
+	groupID := int64(802)
+	group := &Group{
+		ID:                 groupID,
+		Platform:           PlatformAnthropic,
+		Status:             StatusActive,
+		Hydrated:           true,
+		RateMultiplier:     1.0,
+		SubscriptionType:   SubscriptionTypeSubscriptionToken,
+		PeakRateEnabled:    true,
+		PeakStart:          "00:00",
+		PeakEnd:            "23:59",
+		PeakRateMultiplier: 2.0,
+		OffPeakMultiplier:  1.0,
+		PeakModelMultipliers: map[string]PeakModelMultiplierRule{
+			cheaper: {Peak: 0.5, OffPeak: 1.0},
+		},
+	}
+	pricingAt := time.Date(2026, 6, 29, 10, 0, 0, 0, timezone.Location())
+
+	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+		Result: &ForwardResult{
+			RequestID:             "gateway_response_model_token_sub_mult",
+			Usage:                 ClaudeUsage{InputTokens: 100, OutputTokens: 50},
+			Model:                 pricier,
+			UpstreamResponseModel: cheaper,
+			Duration:              time.Second,
+		},
+		APIKey:       &APIKey{ID: 501, GroupID: &groupID, Group: group},
+		User:         &User{ID: 601},
+		Account:      &Account{ID: 701},
+		Subscription: &UserSubscription{ID: 901, UserID: 601, GroupID: groupID},
+		PricingAt:    pricingAt,
+		ChannelUsageFields: ChannelUsageFields{
+			ChannelID:          9,
+			OriginalModel:      pricier,
+			ChannelMappedModel: pricier,
+			BillingModelSource: BillingModelSourceResponse,
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.InDelta(t, 0.5, usageRepo.lastLog.RateMultiplier, 1e-12)
+	require.Equal(t, 1, subRepo.incrementTokenCalls)
+	// totalTokens=150, responseMultiplier=0.5 => 75（若误用基线倍率 2.0 会扣 300）
+	require.Equal(t, int64(75), subRepo.lastTokens)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_ResponseModelSyncsMultiplierForFreeFastAndTokenSubscription(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	subRepo := &openAIRecordUsageSubRepoStub{}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+	tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
+	cheaper, pricier, _, _ := orderedResponseBillingModels(t, svc.billingService, tokens, openAICheapFixtureModel, openAIPriceyFixtureModel)
+
+	groupID := int64(803)
+	group := &Group{
+		ID:                 groupID,
+		Platform:           PlatformOpenAI,
+		Status:             StatusActive,
+		Hydrated:           true,
+		RateMultiplier:     1.0,
+		SubscriptionType:   SubscriptionTypeSubscriptionToken,
+		FreeOpenAIFast:     true,
+		PeakRateEnabled:    true,
+		PeakStart:          "00:00",
+		PeakEnd:            "23:59",
+		PeakRateMultiplier: 2.0,
+		OffPeakMultiplier:  1.0,
+		PeakModelMultipliers: map[string]PeakModelMultiplierRule{
+			cheaper: {Peak: 0.5, OffPeak: 1.0},
+		},
+	}
+	pricingAt := time.Date(2026, 6, 29, 10, 0, 0, 0, timezone.Location())
+	priorityTier := "priority"
+
+	expectedStandardCost, err := svc.billingService.CalculateCost(cheaper, tokens, 0.5)
+	require.NoError(t, err)
+
+	err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:                   "openai_response_model_free_fast_token_sub",
+			Model:                       pricier,
+			UpstreamModel:               pricier,
+			UpstreamResponseModel:       cheaper,
+			ServiceTier:                 &priorityTier,
+			UpstreamResponseServiceTier: priorityTier,
+			Usage:                       OpenAIUsage{InputTokens: 100, OutputTokens: 50},
+			Duration:                    time.Second,
+		},
+		APIKey:       &APIKey{ID: 10, GroupID: &groupID, Group: group},
+		User:         &User{ID: 20},
+		Account:      &Account{ID: 30, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+		Subscription: &UserSubscription{ID: 902, UserID: 20, GroupID: groupID},
+		PricingAt:    pricingAt,
+		ChannelUsageFields: ChannelUsageFields{
+			ChannelID:          9,
+			OriginalModel:      pricier,
+			ChannelMappedModel: pricier,
+			BillingModelSource: BillingModelSourceResponse,
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.InDelta(t, 0.5, usageRepo.lastLog.RateMultiplier, 1e-12)
+	require.InDelta(t, expectedStandardCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12, "FreeOpenAIFast 实收价必须采用 responseMultiplier 而非基线倍率")
+	require.Equal(t, 1, subRepo.incrementTokenCalls)
+	require.Equal(t, int64(75), subRepo.lastTokens)
 }

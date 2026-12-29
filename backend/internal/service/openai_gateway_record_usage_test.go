@@ -165,9 +165,11 @@ func (s *openAIRecordUsageUserRepoStub) SetBalance(ctx context.Context, id int64
 type openAIRecordUsageSubRepoStub struct {
 	UserSubscriptionRepository
 
-	incrementCalls int
-	incrementErr   error
-	lastCtxErr     error
+	incrementCalls      int
+	incrementTokenCalls int
+	lastTokens          int64
+	incrementErr        error
+	lastCtxErr          error
 }
 
 func (s *openAIRecordUsageSubRepoStub) IncrementUsage(ctx context.Context, id int64, costUSD float64) error {
@@ -176,7 +178,9 @@ func (s *openAIRecordUsageSubRepoStub) IncrementUsage(ctx context.Context, id in
 	return s.incrementErr
 }
 
-func (s *openAIRecordUsageSubRepoStub) IncrementUsageTokens(_ context.Context, _ int64, _ int64) error {
+func (s *openAIRecordUsageSubRepoStub) IncrementUsageTokens(_ context.Context, _ int64, tokens int64) error {
+	s.incrementTokenCalls++
+	s.lastTokens = tokens
 	return nil
 }
 func (s *openAIRecordUsageSubRepoStub) ResetUsageUSDByGroupID(_ context.Context, _ int64) error {

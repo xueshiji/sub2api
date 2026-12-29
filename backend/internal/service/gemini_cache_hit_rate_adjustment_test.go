@@ -333,3 +333,70 @@ func TestGeminiCompat_ResponseUnchangedWhenRealCacheHitRateNotAboveThreshold(t *
 		})
 	}
 }
+
+func TestGeminiInteractions_ClientUsageMatchesBilledUsageWhenCacheHitRateAdjusted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := geminiCacheAdjAccount(false)
+	group := &Group{ID: 1, CacheHitRateAdjustment: 0.05}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/interactions", nil).WithContext(ctx)
+
+		upstreamBody := `{"id":"int_ns_1","status":"completed","usage":{"total_input_tokens":10000,"total_cached_tokens":8000,"total_output_tokens":5}}`
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+		}
+		svc := &GeminiMessagesCompatService{cfg: &config.Config{}}
+
+		usage, _, failed, err := svc.handleInteractionsNonStreamingResponse(c, resp, account, "req-ns-1")
+		require.NoError(t, err)
+		require.False(t, failed)
+		// 返回给 RecordUsage 的必须是未修正的原始 usage，避免二次修正
+		require.Equal(t, ClaudeUsage{InputTokens: 2000, OutputTokens: 5, CacheReadInputTokens: 8000}, *usage)
+		// 客户端收到的响应体必须已按 5% 修正
+		require.Equal(t, int64(10000), gjson.GetBytes(rec.Body.Bytes(), "usage.total_input_tokens").Int())
+		require.Equal(t, int64(7500), gjson.GetBytes(rec.Body.Bytes(), "usage.total_cached_tokens").Int())
+
+		billed := geminiCacheAdjBilledUsage(t, &ForwardResult{
+			RequestID: "req-ns-1", Model: "gemini-2.5-flash", Usage: *usage, Duration: time.Second,
+		}, account)
+		require.Equal(t, 2500, billed.InputTokens)
+		require.Equal(t, 7500, billed.CacheReadInputTokens)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/interactions", nil).WithContext(ctx)
+
+		sseBody := "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_s_1\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":10000,\"total_cached_tokens\":8000,\"total_output_tokens\":5}}}\n\n"
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+		svc := &GeminiMessagesCompatService{cfg: &config.Config{}}
+
+		streamRes, err := svc.handleInteractionsStreamingResponse(c, resp, time.Now(), account, "req-s-1")
+		require.NoError(t, err)
+		require.False(t, streamRes.failed)
+		require.Equal(t, ClaudeUsage{InputTokens: 2000, OutputTokens: 5, CacheReadInputTokens: 8000}, *streamRes.usage)
+
+		payloads := geminiCacheAdjSSEPayloads(rec.Body.String())
+		require.Len(t, payloads, 1)
+		require.Equal(t, int64(10000), gjson.Get(payloads[0], "interaction.usage.total_input_tokens").Int())
+		require.Equal(t, int64(7500), gjson.Get(payloads[0], "interaction.usage.total_cached_tokens").Int())
+
+		billed := geminiCacheAdjBilledUsage(t, &ForwardResult{
+			RequestID: "req-s-1", Model: "gemini-2.5-flash", Usage: *streamRes.usage, Duration: time.Second,
+		}, account)
+		require.Equal(t, 2500, billed.InputTokens)
+		require.Equal(t, 7500, billed.CacheReadInputTokens)
+	})
+}

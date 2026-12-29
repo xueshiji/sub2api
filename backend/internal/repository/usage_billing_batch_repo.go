@@ -325,15 +325,36 @@ func groupUsageBillingAmounts(cmds []*service.UsageBillingCommand, applied []boo
 }
 
 func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool) error {
-	groups, ids := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+	usdGroups, usdIDs := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
 		if cmd.SubscriptionID == nil {
 			return 0, 0, false
 		}
 		return *cmd.SubscriptionID, cmd.SubscriptionCost, true
 	})
-	for _, id := range ids {
-		if err := incrementUsageBillingSubscription(ctx, tx, id, groups[id].sum.InexactFloat64()); err != nil {
-			return err
+
+	tokenGroups := make(map[int64]int64)
+	for i, cmd := range cmds {
+		if !applied[i] || cmd.SubscriptionID == nil || !cmd.IsSubscriptionToken || cmd.SubscriptionTokens <= 0 {
+			continue
+		}
+		tokenGroups[*cmd.SubscriptionID] += cmd.SubscriptionTokens
+	}
+	tokenIDs := make([]int64, 0, len(tokenGroups))
+	for id := range tokenGroups {
+		tokenIDs = append(tokenIDs, id)
+	}
+	sort.Slice(tokenIDs, func(a, b int) bool { return tokenIDs[a] < tokenIDs[b] })
+
+	for _, id := range mergeSortedIDs(usdIDs, tokenIDs) {
+		if tokens := tokenGroups[id]; tokens > 0 {
+			if err := incrementUsageBillingSubscriptionTokens(ctx, tx, id, tokens); err != nil {
+				return err
+			}
+		}
+		if group := usdGroups[id]; group != nil {
+			if err := incrementUsageBillingSubscription(ctx, tx, id, group.sum.InexactFloat64()); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

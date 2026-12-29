@@ -1057,7 +1057,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 创建使用日志（主字段写入修正后口径；管理员审计字段记录修正比例与扣减量）
 	accountRateMultiplier := account.BillingRateMultiplier()
 	usageLog := s.buildRecordUsageLog(ctx, input, billingResult, apiKey, user, account, subscription,
-		requestedModel, multiplier, imageMultiplier, accountRateMultiplier, billingType, cacheTTLOverridden, cost)
+		requestedModel, costMultiplier, imageMultiplier, accountRateMultiplier, billingType, cacheTTLOverridden, cost)
 	usageLog.CacheHitRateAdjustment = adj.Adjustment
 	usageLog.CacheReadTokensReduction = adj.Reduction
 	if adj.Applied {
@@ -1106,7 +1106,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		APIKeyService:              input.APIKeyService,
 		Platform:                   quotaPlatform,
 		SimpleModeKeyRateLimitOnly: simpleModeKeyRateLimitOnly,
-		EffectiveTokenMultiplier:   multiplier,
+		EffectiveTokenMultiplier:   costMultiplier,
 	}
 	if adj.Applied {
 		rc := rawTotalCost

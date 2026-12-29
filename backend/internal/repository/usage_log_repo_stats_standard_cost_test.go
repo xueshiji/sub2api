@@ -94,8 +94,9 @@ func TestUsageLogRepositoryAccountStandardCostReadsRealCostForHitRateAdjustedRow
 	}
 }
 
-// GetAccountUsageStats 的按天 cost 取 total_cost，与模型、端点明细的 cost 同口径。
-func TestUsageLogRepositoryAccountUsageStatsStandardCostSumsDailyTotalCost(t *testing.T) {
+// GetAccountUsageStats 的按天 cost（汇总为 Summary.TotalStandardCost）在缓存命中率修正生效时
+// 取修正前售价口径 total_cost_before_adjustment，与 GetAccountTodayStats/GetAccountWindowStats 口径一致。
+func TestUsageLogRepositoryAccountUsageStatsStandardCostReadsRealCostForHitRateAdjustedRows(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := newUsageLogRepositoryWithSQL(nil, db)
 
@@ -104,7 +105,7 @@ func TestUsageLogRepositoryAccountUsageStatsStandardCostSumsDailyTotalCost(t *te
 	endTime := startTime.Add(24 * time.Hour)
 
 	mock.ExpectQuery(`(?s)TO_CHAR\(created_at, 'YYYY-MM-DD'\) as date,.*`+
-		`COALESCE\(SUM\(total_cost\), 0\) as cost,`+
+		`COALESCE\(SUM\(CASE WHEN cache_hit_rate_adjustment > 0 THEN COALESCE\(total_cost_before_adjustment, account_stats_cost, total_cost\) ELSE total_cost END\), 0\) as cost,`+
 		`.*FROM usage_logs WHERE account_id = \$1 AND created_at >= \$2 AND created_at < \$3 GROUP BY date`).
 		WithArgs(accountID, startTime, endTime).
 		WillReturnRows(sqlmock.NewRows([]string{"date", "requests", "tokens", "cost", "actual_cost", "user_cost"}).
@@ -125,5 +126,31 @@ func TestUsageLogRepositoryAccountUsageStatsStandardCostSumsDailyTotalCost(t *te
 	require.NotNil(t, resp)
 	require.InDelta(t, 0.72175, resp.Summary.TotalStandardCost, 0.0000001)
 	require.InDelta(t, 0.62175, resp.Summary.TotalCost, 0.0000001)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUsageLogRepositoryAccountStatsAggregatedReadsRealCostForHitRateAdjustedRows(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+
+	accountID := int64(7)
+	startTime := time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC)
+	endTime := startTime.Add(24 * time.Hour)
+
+	mock.ExpectQuery(`(?s)SELECT\s+COUNT\(\*\) as total_requests,.*`+
+		`COALESCE\(SUM\(CASE WHEN cache_hit_rate_adjustment > 0 THEN COALESCE\(total_cost_before_adjustment, account_stats_cost, total_cost\) ELSE total_cost END\), 0\) as total_cost,`+
+		`.*FROM usage_logs\s+WHERE account_id = \$1 AND created_at >= \$2 AND created_at < \$3`).
+		WithArgs(accountID, startTime, endTime).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"total_requests", "total_input_tokens", "total_output_tokens",
+			"total_cache_tokens", "total_cache_creation_tokens", "total_cache_read_tokens",
+			"total_cost", "total_actual_cost", "avg_duration_ms",
+		}).AddRow(int64(2), int64(4000), int64(500), int64(25500), int64(0), int64(25500), 0.72175, 1.5, 120.0))
+
+	stats, err := repo.GetAccountStatsAggregated(context.Background(), accountID, startTime, endTime)
+	require.NoError(t, err)
+	require.NotNil(t, stats)
+	require.InDelta(t, 0.72175, stats.TotalCost, 0.0000001)
+	require.InDelta(t, 1.5, stats.TotalActualCost, 0.0000001)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
